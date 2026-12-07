@@ -1,0 +1,35 @@
+# agent_harness
+
+独立于业务项目和 Agent 模型的、可复用且可评估的工作能力：通用 Skills、评估框架和质量原则。业务仓库以明确版本引用这里的 Skill，可以独立升级和回滚。
+
+## 状态
+
+早期阶段。仓库目前为私有，内容按公开标准编写，转公开的时间待定。MVP 以 **PR Reviewer** 为试点，在 [OpenTrader](https://github.com/raymizzou/open_trader) 上验证三件事：可度量、可进化、可迁移。
+
+总纲和路线图见 [Issue #1](https://github.com/raymizzou/agent_harness/issues/1)。
+
+## 与业务仓库的关系
+
+| 放在这里（本仓库） | 放在业务仓库 |
+| --- | --- |
+| 通用 Skill 的源文件与版本 | 锁定的 Skill 版本（`skills-lock.json` 与已安装的 Skill） |
+| 评估框架：case 格式、runner、比较与回归门禁 | Eval 案例、标准答案、项目规则、评估结果 |
+| 质量原则；不含业务内容的合成案例 | 业务知识与项目约束 |
+| 脱敏的 Improvement Issue | Feedback 记录（发生失败的地方） |
+
+业务代码、真实 Eval 案例、凭据和个人信息**不进入**本仓库。回流的证据仅限聚合指标和报告。本仓库计划公开，其中所有内容（含 Issue、PR、Release）都按公开内容对待。
+
+## 目录
+
+只创建实际用到的目录，其余按需建立。
+
+```
+agent_harness/
+└── README.md
+```
+
+计划中：`docs/decisions/`（架构决策记录）、`skills/<名字>/SKILL.md`（Skill 源文件）、`evals/`（评估框架与合成案例）。
+
+## 许可证
+
+待定，转公开前确定。
