@@ -25,10 +25,19 @@
 
 ```
 agent_harness/
-└── README.md
+├── README.md
+└── docs/decisions/     # 架构决策记录（ADR）
 ```
 
-计划中：`docs/decisions/`（架构决策记录）、`skills/<名字>/SKILL.md`（Skill 源文件）、`evals/`（评估框架与合成案例）。
+计划中：`skills/<名字>/SKILL.md`（Skill 源文件）、`evals/`（评估框架与合成案例）。
+
+## 决策记录
+
+- [ADR-0001：Skill 的存放、版本锁定与多运行时消费](docs/decisions/0001-skill-distribution.md)
+
+## 如何使用某个 Skill
+
+Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 tag 安装进业务仓库的项目层，并随业务仓库提交。这是 ADR-0001 提出的做法，尚未用真实 GitHub 上的 tag 走通；具体命令、目录布局和升级回滚方式见该 ADR。
 
 ## 许可证
 
