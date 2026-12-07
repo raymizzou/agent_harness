@@ -37,7 +37,7 @@ agent_harness/
 
 ## 如何使用某个 Skill
 
-Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 tag 安装进业务仓库的项目层，并随业务仓库提交。具体命令、目录布局和升级回滚方式见 ADR-0001。
+Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 tag 安装进业务仓库的项目层，并随业务仓库提交。这是 ADR-0001 提出的做法，尚未用真实 GitHub 上的 tag 走通；具体命令、目录布局和升级回滚方式见该 ADR。
 
 ## 许可证
 
