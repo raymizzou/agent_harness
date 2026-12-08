@@ -44,7 +44,7 @@ agent_harness/
 
 ## 如何使用某个 Skill
 
-Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 tag 安装进业务仓库的项目层，并随业务仓库提交。这是 ADR-0001 提出的做法，尚未用真实 GitHub 上的 tag 走通；具体命令、目录布局和升级回滚方式见该 ADR。
+Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 tag 安装进业务仓库的项目层，并随业务仓库提交。这是 ADR-0001 提出的做法。v0.1.0 已用真实 tag 在 Linux 和 macOS 上安装成功，Claude Code、Codex、Antigravity 在装有它的项目里都能给出它的描述（记录见 [Issue #11](https://github.com/raymizzou/agent_harness/issues/11) 与 [#6](https://github.com/raymizzou/agent_harness/issues/6)；Antigravity 无法确认它没有自行读文件）。升级与回滚还没有用真实 tag 验证过。具体命令、目录布局和升级回滚方式见该 ADR。
 
 ## 许可证
 
