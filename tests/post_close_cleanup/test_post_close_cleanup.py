@@ -1506,7 +1506,7 @@ def test_formatted_comment_table_verdict_overrides_checked_item(tickets, verdict
     assert worktree.exists() == (not freed)
 
 
-@pytest.mark.parametrize("separator", [" — ", " – ", " - ", "：", " | ", " "])
+@pytest.mark.parametrize("separator", [" — ", " – ", " - ", "：", " | ", " -> ", " → "])
 def test_checked_failure_with_explanation_is_retained_until_overridden(tickets, separator):
     repo, roots, args = tickets
     worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
@@ -1560,3 +1560,137 @@ def test_archived_child_follows_owning_worktree_decision(tickets, tmp_path, cond
         elif condition == "unverified-archive":
             assert "retained_children" in paths[str(worktree)]["reason"]
             assert paths[str(child)]["reason"] == paths[str(worktree)]["reason"]
+
+
+@pytest.mark.parametrize("source,heading", [
+    ("comment", "验收前 CI 检查"),
+    ("comment", "Pre-acceptance CI"),
+    ("body", "验收前准备"),
+    ("body", "Before acceptance"),
+    ("column", "验收前检查"),
+])
+def test_pre_acceptance_heading_or_column_does_not_approve(tickets, source, heading):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    content = f"## {heading}\n| Check | Status |\n| --- | --- |\n| Lint | PASS |"
+    issue = {"number": 42, "state": "CLOSED", "body": "Task description", "comments": []}
+    if source == "body":
+        issue["body"] = content
+    elif source == "column":
+        issue["comments"] = [{"body": f"| {heading} | Status |\n| --- | --- |\n| Lint | PASS |"}]
+    else:
+        issue["comments"] = [{"body": content}]
+    write_json(roots["fixtures"] / "42.json", issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+
+@pytest.mark.parametrize("followup", [
+    "验收 B：PASS",
+    "| ID | Result |\n| --- | --- |\n| B | PASS |",
+    "验收 Second criterion：PASS",
+])
+def test_blank_acceptance_table_row_blocks_until_disposition(tickets, followup):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    issue = {
+        "number": 42, "state": "CLOSED", "body": "Task description",
+        "comments": [{"body": "## 验收\n| ID | Criterion | Result |\n| --- | --- | --- |\n"
+                              "| A | First criterion | PASS |\n| B | Second criterion | |"}],
+    }
+    write_json(roots["fixtures"] / "42.json", issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"].append({"body": followup})
+    write_json(roots["fixtures"] / "42.json", issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize("result", ["**FAIL（服务未启动）**", "`FAIL (down)`", "__`FAIL: service down`__"])
+def test_whole_cell_formatting_preserves_failure_with_explanation(tickets, result):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    write_json(roots["fixtures"] / "42.json", {
+        "number": 42, "state": "CLOSED", "body": "## Acceptance\n- [x] A",
+        "comments": [{"body": f"| ID | Result |\n| --- | --- |\n| A | {result} |"}],
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+
+@pytest.mark.parametrize("criterion,freed", [
+    ("有效输入应返回 PASS — FAIL（实际返回错误）", False),
+    ("非法输入应返回 FAIL 状态", True),
+    ("无效输入应返回 FAIL — PASS（返回正确）", True),
+    ("FAIL（原因）", False),
+])
+def test_checkbox_prose_is_separate_from_trailing_delimited_verdict(tickets, criterion, freed):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    issue = {
+        "number": 42, "state": "CLOSED", "body": f"## 验收\n- [x] {criterion}",
+        "comments": [],
+    }
+    fixture = roots["fixtures"] / "42.json"
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.exists() != freed
+    if not freed:
+        assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+    if criterion.startswith("有效输入"):
+        issue["comments"].append({"body": "| ID | Result |\n| --- | --- |\n| 有效输入应返回 PASS | PASS |"})
+        write_json(fixture, issue)
+        cli(*args, "--issue", 42, "--apply", "--no-writeback")
+        assert not worktree.exists()
+
+
+def test_clean_nested_git_worktree_is_removed_independently_of_primary_checkout(tickets):
+    repo, roots, args = tickets
+    with (repo / ".gitignore").open("a") as ignored:
+        ignored.write(".worktrees/\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-m", "Ignore nested fixture worktrees")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    nested = repo / ".worktrees" / "issue42-source"
+    nested.parent.mkdir()
+    add_worktree(repo, nested, "issue42-source")
+    primary_head = git(repo, "rev-parse", "HEAD")
+
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not nested.exists() and str(nested) not in git(repo, "worktree", "list", "--porcelain")
+    assert git(repo, "rev-parse", "HEAD") == primary_head
+    assert git(repo, "branch", "--list", "issue42-source")
+    assert (repo / "source.txt").read_text() == "tracked source"
+    assert ticket_ledger(roots)["paths"][str(nested)]["status"] == "freed"
+
+
+def test_git_only_worktree_and_archived_child_replay_together(tickets, tmp_path):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, tmp_path / "outside-candidates", "issue42-source")
+    child = worktree / "source.txt"
+    archive = tmp_path / "source.txt.zst"
+    compressed_fixture(child, archive)
+    write_json(roots["evidence"] / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(child)],
+        "requires_archive": {str(child): str(archive)},
+    })
+
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    first = ticket_ledger(roots)
+    assert not worktree.exists() and not child.exists()
+    assert first["paths"][str(worktree)]["status"] == "freed"
+    assert first["paths"][str(child)] == {
+        "status": "freed", "covered_by": str(worktree), "logical_bytes": 0,
+    }
+    assert first["reclaimed_logical_bytes"] == first["paths"][str(worktree)]["logical_bytes"] > 0
+
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    replay = ticket_ledger(roots)
+    assert replay["paths"][str(worktree)]["status"] == replay["paths"][str(child)]["status"] == "already_freed"
+    assert replay["reclaimed_logical_bytes"] == 0
+    assert replay["total_reclaimed_logical_bytes"] == first["reclaimed_logical_bytes"]

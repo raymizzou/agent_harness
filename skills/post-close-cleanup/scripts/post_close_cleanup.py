@@ -373,13 +373,41 @@ def table_cells(line):
     return [part.strip() for part in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
 
 
-ACCEPTANCE_TABLE_LABEL = re.compile(r"验收|驗收|\b(?:acceptance|criterion|ac-\d+)\b", re.IGNORECASE)
+ACCEPTANCE_HEADING = re.compile(
+    r"(?:post[- ]?delivery\s+)?(?:issue\s+)?"
+    r"(?:acceptance(?:\s+(?:criteria|criterion|results?|records?|checklists?|summary|table))?"
+    r"|criteria|criterion|ac-\d+"
+    r"|验收(?:标准|结果|记录|清单|汇总|结论|表|项)?"
+    r"|驗收(?:標準|結果|記錄|清單|匯總|結論|表|項)?)",
+    re.IGNORECASE,
+)
+ACCEPTANCE_ROW_LABEL = re.compile(rf"(?:{ACCEPTANCE_PREFIX}|ac-\d+)(?=$|[\s:：])", re.IGNORECASE)
+CHECKBOX_VERDICT = re.compile(
+    r"(?:^|->\s*|[—–:：|=→]\s*|\s+-\s+)(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?!\w)",
+    re.IGNORECASE,
+)
 FORMATTED_VERDICT = re.compile(
     r"^([`*_]+)\s*(PASS|FAIL|USER_ACCEPTED|N/A)\s*([`*_]+)", re.IGNORECASE,
 )
 
 
+def acceptance_heading(value):
+    return bool(ACCEPTANCE_HEADING.fullmatch(criterion_label(value.rstrip("# "))))
+
+
+def checked_verdict(title):
+    notes = ("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")
+    for verdict in reversed(list(CHECKBOX_VERDICT.finditer(title))):
+        remainder = title[verdict.end():]
+        if (not remainder.strip() or remainder.lstrip().startswith(notes)
+                or (verdict["outcome"].upper() == "N/A" and remainder[:1].isspace())):
+            return title[:verdict.start()].strip(), disposition(verdict, title)
+    return title, "PASS"
+
+
 def table_disposition(cell, notes):
+    while outer := re.fullmatch(r"([`*_]+)(.+?)\1", cell):
+        cell = outer[2].strip()
     formatted = FORMATTED_VERDICT.match(cell)
     if formatted and formatted[1] == formatted[3][::-1]:
         cell = formatted[2] + cell[formatted.end():]
@@ -401,7 +429,7 @@ def acceptance_items(section, *, tables_only=False):
             level = len(heading[1])
             while headings and headings[-1][0] >= level:
                 headings.pop()
-            headings.append((level, bool(ACCEPTANCE_TABLE_LABEL.search(heading[2]))))
+            headings.append((level, acceptance_heading(heading[2])))
         bullet = re.match(r" *(?:[-*+] |([0-9]+)[.)] )(.+)$", line[0])
         if bullet and not tables_only:
             value = bullet[2].strip()
@@ -409,13 +437,10 @@ def acceptance_items(section, *, tables_only=False):
             title = value[checkbox.end():] if checkbox else value
             outcome = None
             if checkbox:
-                outcome = "UNCHECKED" if checkbox[1] == " " else "PASS"
-                inline = VERDICT.match(title)
-                if outcome == "PASS" and inline and (
-                    not inline["label"] or re.search(r"[\s—–\-:：=|][\s`*]*$", inline["label"])
-                ):
-                    outcome = disposition(inline, title)
-                    title = inline["label"].rstrip(" \t—–-:：=|`*")
+                if checkbox[1] == " ":
+                    outcome = "UNCHECKED"
+                else:
+                    title, outcome = checked_verdict(title)
             aliases = {criterion_label(title)}
             if bullet[1]:
                 aliases.add(bullet[1])
@@ -438,7 +463,7 @@ def acceptance_items(section, *, tables_only=False):
                     "理由", "原因", "备注", "備註", "说明", "說明",
                 }]
                 labeled_table = any(labeled for _, labeled in headings) or any(
-                    ACCEPTANCE_TABLE_LABEL.search(header) for header in headers
+                    acceptance_heading(header) for header in headers
                 )
                 index += 2
                 while index < len(lines) and (cells := table_cells(lines[index][0])):
@@ -449,7 +474,7 @@ def acceptance_items(section, *, tables_only=False):
                     for column in result_columns:
                         if column < len(cells) and (outcome := table_disposition(cells[column], notes)):
                             break
-                    labeled = labeled_table or any(ACCEPTANCE_TABLE_LABEL.search(alias) for alias in aliases)
+                    labeled = labeled_table or any(ACCEPTANCE_ROW_LABEL.match(alias) for alias in aliases)
                     yield row.start(), row.end(), aliases - {""}, outcome, labeled
                     index += 1
                 continue
@@ -467,7 +492,7 @@ def accepted(data, states):
     last_criterion = 0
     unstructured = False
     for index, heading in enumerate(headings):
-        if not re.search(ACCEPTANCE_PREFIX, heading[2], re.IGNORECASE):
+        if not acceptance_heading(heading[2]):
             continue
         end = next((other.start() for other in headings[index + 1:]
                     if len(other[1]) <= len(heading[1])), len(body))
@@ -492,6 +517,21 @@ def accepted(data, states):
 
     verdicts = {}
     extra_verdicts = {}
+    extra_aliases = {}
+
+    def record_extra(aliases, outcome):
+        keys = {extra_aliases[alias] for alias in aliases if alias in extra_aliases}
+        if len(keys) > 1:
+            if outcome in {"FAIL", "UNJUSTIFIED_N/A"}:
+                extra_verdicts[min(keys)] = outcome
+            return
+        key = next(iter(keys), min(aliases, default="acceptance table"))
+        extra_aliases.update((alias, key) for alias in aliases)
+        if outcome is None:
+            extra_verdicts.setdefault(key, "PENDING")
+        else:
+            extra_verdicts[key] = outcome
+
     summary = None
     comments = list(issue_comments(data))
     comment_rows = {}
@@ -507,14 +547,16 @@ def accepted(data, states):
         offset += len(raw_line)
         if start in comment_rows:
             aliases, outcome, labeled = comment_rows[start]
-            if outcome:
-                matches = set().union(*(slots.get(alias, set()) for alias in aliases))
-                if len(matches) == 1:
+            matches = set().union(*(slots.get(alias, set()) for alias in aliases))
+            if len(matches) == 1:
+                if outcome is not None:
                     verdicts[next(iter(matches))] = outcome
-                elif labeled or matches:
-                    # An ambiguous alias cannot approve multiple declared items.
-                    if not matches or outcome not in POSITIVE_VERDICTS:
-                        extra_verdicts[min(aliases, default="acceptance table")] = outcome
+            elif matches:
+                # An ambiguous alias cannot approve multiple declared items.
+                if outcome is not None and outcome not in POSITIVE_VERDICTS:
+                    record_extra(aliases, outcome)
+            elif (labeled or aliases.intersection(extra_aliases)) and (aliases or outcome is not None):
+                record_extra(aliases, outcome)
             continue
         if start in declared:
             _, inline = declared[start]
@@ -544,14 +586,14 @@ def accepted(data, states):
         if len(matches) == 1:
             verdicts[next(iter(matches))] = outcome
         elif prefix and label:
-            extra_verdicts[label] = outcome
+            record_extra({label}, outcome)
         elif prefix:
             if after_criteria or outcome == "FAIL":
                 summary = outcome
         elif outcome == "FAIL":
             return False
 
-    invalid = {"FAIL", "UNJUSTIFIED_N/A"}
+    invalid = {"FAIL", "UNJUSTIFIED_N/A", "PENDING"}
     if summary in invalid or invalid.intersection([*verdicts.values(), *extra_verdicts.values()]):
         return False
     if summary in {"PASS", "USER_ACCEPTED"}:
@@ -957,11 +999,11 @@ class TicketCleanup:
     def verify_archive(self, candidate, rule):
         return archive_verified(candidate, rule, self.roots, self.archive_cache)
 
+    def is_worktree(self, path):
+        return path in self.worktrees or (not path.is_symlink() and (path / ".git").exists())
+
     def path_numbers(self, path):
-        confirmed_worktree = path in self.worktrees or (
-            not path.is_symlink() and path.is_dir() and (path / ".git").exists()
-        )
-        return ticket_numbers(path.name, shorthand=path.parent in self.roots or confirmed_worktree)
+        return ticket_numbers(path.name, shorthand=path.parent in self.roots or self.is_worktree(path))
 
     def worktree_numbers(self, path):
         branch = self.worktrees[path].get("branch", "")
@@ -1082,8 +1124,9 @@ class TicketCleanup:
                 and not symlinked(path / entry[3:].rstrip("/"))]
 
     def owning_worktree(self, path):
-        return next((parent for parent in path.parents
-                     if parent in self.worktrees or (parent / ".git").exists()), None)
+        if self.is_worktree(path):
+            return None
+        return next((parent for parent in path.parents if self.is_worktree(parent)), None)
 
     def path_plan(self, paths, previous, related, rules):
         outcomes = {}
@@ -1100,13 +1143,12 @@ class TicketCleanup:
             if prior.get("status") in {"freed", "already_freed"} and not path.exists() and not symlinked(path):
                 outcomes[path] = {**prior, "status": "already_freed"}
                 return "already_freed"
-            if path not in self.worktrees and not any(
+            in_scope = path in self.worktrees or any(
                 contains(root, path) and root != path for root in self.roots
-            ):
-                outcomes[path] = retained("outside_candidate_roots")
-                return "retained"
-
-            if (owner := self.owning_worktree(path)) is not None and (path.exists() or path.is_symlink()):
+            )
+            owner = self.owning_worktree(path)
+            if (owner is not None and (path.exists() or path.is_symlink())
+                    and (in_scope or owner in self.worktrees or any(contains(root, owner) for root in self.roots))):
                 if owner in outcomes or owner in paths:
                     assess(owner)
                 else:
@@ -1118,11 +1160,15 @@ class TicketCleanup:
                     outcomes[path] = retained(owner_result.get("reason", "owning_worktree_not_enrolled"))
                 return outcomes[path]["status"]
 
+            if not in_scope:
+                outcomes[path] = retained("outside_candidate_roots")
+                return "retained"
+
             reason = rules.reason(path)
             if not path.exists() and not reason:
                 outcomes[path] = retained("unknown_missing_without_freed_record")
                 return "retained"
-            is_worktree = path in self.worktrees or (path / ".git").exists()
+            is_worktree = self.is_worktree(path)
             if reason:
                 if reason in {"protected_path", "active_or_service_referenced"} and path.is_dir() and not is_worktree:
                     specific = self.protected | self.active | {self.ledger, self.root, *self.roots}
@@ -1145,8 +1191,7 @@ class TicketCleanup:
                     if rules.contains_boundary(path) or any(
                         descendant != path and (
                             rules.reason(descendant, cache_link=self.ignored_cache_link(descendant, caches))
-                            or descendant in self.worktrees
-                            or not descendant.is_symlink() and (descendant / ".git").exists()
+                            or self.is_worktree(descendant)
                         )
                         for descendant in walk(path)
                     ):
@@ -1206,6 +1251,8 @@ class TicketCleanup:
     def remove(self, path, kind, rules, *, abandoned=False, copy_context=(None, False)):
         if self.owning_worktree(path) is not None:
             raise CleanupError("covered_by_worktree")
+        if kind != "worktree" and self.is_worktree(path):
+            raise CleanupError("candidate_became_worktree")
         if in_use(path):
             raise CleanupError("candidate became active")
         caches = []
@@ -1380,7 +1427,8 @@ class TicketCleanup:
                                     copy_context=copy_contexts.get(path, (None, False)))
                         result.update(status="freed", logical_bytes=size)
                         for child in covered.get(str(path), []):
-                            child.update(status="freed")
+                            child.clear()
+                            child.update(status="freed", covered_by=str(path), logical_bytes=0)
                         report["reclaimed_logical_bytes"] += size
                         report["total_reclaimed_logical_bytes"] += size
                         atomic_json(target, report)
