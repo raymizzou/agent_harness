@@ -38,7 +38,7 @@ agent_harness/
 | 名字 | 状态 | 说明 |
 | --- | --- | --- |
 | [`pr-reviewer`](skills/pr-reviewer/SKILL.md) | v0.1.0，尚无 Eval 基线 | 独立、只读地评审一个 PR：问题背景与修法是否被遵循，测试是否完备。契约见 [Issue #6](https://github.com/raymizzou/agent_harness/issues/6) |
-| [`post-close-cleanup`](skills/post-close-cleanup/SKILL.md) | v0.2.0，待项目采用 | 核实工单关闭与验收后清理工作副本，或按保留期处理本机 Codex 会话。 |
+| [`post-close-cleanup`](skills/post-close-cleanup/SKILL.md) | v0.2.0，待项目采用 | 关单时预览工作副本和闲置 Codex 会话，经确认后清理。 |
 
 ## 决策记录
 

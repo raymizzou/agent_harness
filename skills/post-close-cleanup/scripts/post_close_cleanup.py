@@ -98,8 +98,17 @@ def read_json(path):
 
 def atomic_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    atomic_bytes(path, encoded.encode())
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=f".{path.name}.", delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            json.dump(data, stream, ensure_ascii=False, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -329,561 +338,6 @@ def issue_writeback(args, report, old):
     if readback.get("body") != body or not readback.get("html_url"):
         raise CleanupError("issue comment readback does not match the cleanup report")
     return readback["html_url"]
-
-
-ACCEPTANCE_PREFIX = r"(?:acceptance(?: criteria)?|criterion|验收|驗收)"
-VERDICT = re.compile(
-    r"^(?P<label>.*?)(?<!\w)(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
-    re.IGNORECASE,
-)
-VERDICT_TOKEN = re.compile(
-    r"(?<!\w)(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
-    re.IGNORECASE,
-)
-WHOLE_ACCEPTANCE = re.compile(
-    r"(?:验收(?:标准|條件|条件|项目|項目|项|項)?(?:已)?全部(?:通过|通過)"
-    r"|驗收(?:標準|條件|項目|項)?(?:已)?全部(?:通过|通過)"
-    r"|all acceptance(?: criteria)? (?:have )?passed"
-    r"|acceptance(?: criteria)? (?:have )?all passed)",
-    re.IGNORECASE,
-)
-
-
-def criterion_label(value):
-    value = re.sub(r"^(?:[-+*] |[0-9]+[.)] )", "", value.strip())
-    return " ".join(value.strip(" \t*_:：=`|.。").casefold().split())
-
-
-POSITIVE_VERDICTS = {"PASS", "USER_ACCEPTED", "N/A"}
-
-
-def disposition(verdict, item):
-    outcome = verdict["outcome"].upper()
-    if outcome == "N/A" and not re.search(r"\w", item[verdict.end():]):
-        return "UNJUSTIFIED_N/A"
-    return outcome
-
-
-def positive_summary(line):
-    line = line.strip().strip(" >*_`").rstrip(".。!！")
-    prefix = re.match(rf"^{ACCEPTANCE_PREFIX}\s*[:：]\s*", line, flags=re.IGNORECASE)
-    text = line[prefix.end():] if prefix else line
-    return bool(WHOLE_ACCEPTANCE.fullmatch(text) or prefix and text.upper() in {"PASS", "USER_ACCEPTED"})
-
-
-def table_cells(line):
-    if "|" not in line:
-        return []
-    return [part.strip() for part in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
-
-
-ACCEPTANCE_HEADING = re.compile(
-    r"(?:post[- ]?delivery\s+)?(?:issue\s+)?"
-    r"(?:acceptance(?:\s+(?:criteria|criterion|results?|records?|checklists?|summary|table))?"
-    r"|criteria|criterion|ac-\d+"
-    r"|验收(?:条件|标准|结果|记录|清单|汇总|结论|表|项)?"
-    r"|驗收(?:條件|標準|結果|記錄|清單|匯總|結論|表|項)?)",
-    re.IGNORECASE,
-)
-PRE_ACCEPTANCE_RE = re.compile(r"验收前|驗收前|\b(?:pre[- ]?acceptance|before\s+acceptance)\b", re.IGNORECASE)
-ACCEPTANCE_ROW_LABEL = re.compile(rf"(?:{ACCEPTANCE_PREFIX}|ac-\d+)(?=$|[\s:：])", re.IGNORECASE)
-CHECKBOX_VERDICT = re.compile(
-    r"(?P<separator>^|->\s*|[—–:：|=→]\s*|\s+-\s+|\s+)"
-    r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?!\w)",
-    re.IGNORECASE,
-)
-DELIMITED_VERDICT = re.compile(
-    r"(?:->|[—–:：=→]|\s+-\s+)\s*"
-    r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
-    re.IGNORECASE,
-)
-ENGLISH_EXPECTED = (
-    r"(?:^|[,，;；:：()（）—–\-])\s*expected(?:\s+(?:result|status|outcome|output|value))?"
-    r"|(?<!\bas)(?<!\bis)(?<!\bwas)(?<!\bare)(?<!\bwere)(?<!\bbe)(?<!\bbeen)"
-    r"(?<!\bnot)(?<!\bthan)(?<!\blike)(?<!\bwhen)(?<!\bif)"
-    r"\s+expected(?:\s+(?:result|status|outcome|output|value))?"
-)
-EXPECTED_TAG = re.compile(
-    r"(?:(?:^|[\s,，;；:：()（）—–\-])+(?:期望|预期|預期)"
-    rf"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值))?|{ENGLISH_EXPECTED})\s*$",
-    re.IGNORECASE,
-)
-ACTUAL_SUFFIX = re.compile(
-    r"(?:^|[\s,，;；:：—–\-])+(?:实际|實際|actual)"
-    r"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值|result|status|outcome|output|value))?"
-    r"\s*(?:->|[—–:：=|→]|-\s)?\s*$",
-    re.IGNORECASE,
-)
-EXPECTED_SUFFIX = re.compile(
-    r"(?:(?:^|[\s,，;；:：—–\-])+(?:期望|预期|預期)"
-    rf"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值))?|{ENGLISH_EXPECTED})"
-    r"\s*(?:->|[—–:：=|→]|-\s|\s)+\s*(?:PASS|FAIL|USER_ACCEPTED|N/A)\s*$",
-    re.IGNORECASE,
-)
-FORMATTED_VERDICT = re.compile(
-    r"^([`*_]+)\s*(PASS|FAIL|USER_ACCEPTED|N/A)\s*([`*_]+)", re.IGNORECASE,
-)
-
-
-def acceptance_heading(value):
-    label = criterion_label(value.rstrip("# "))
-    return bool(not PRE_ACCEPTANCE_RE.search(label) and ACCEPTANCE_HEADING.fullmatch(label))
-
-
-def body_acceptance_heading(value):
-    label = criterion_label(value.rstrip("# "))
-    return not PRE_ACCEPTANCE_RE.search(label) and bool(
-        ACCEPTANCE_HEADING.fullmatch(label) or re.search(r"验收|驗收|\bacceptance\b", label, re.IGNORECASE)
-    )
-
-
-def push_acceptance_heading(headings, level, title):
-    while headings and headings[-1][0] >= level:
-        headings.pop()
-    headings.append((level, acceptance_heading(title), bool(PRE_ACCEPTANCE_RE.search(title))))
-
-
-def parenthetical_positions(text):
-    depths = []
-    parenthetical_ends = {}
-    depth = 0
-    for index, char in enumerate(text):
-        depths.append(depth)
-        if char in "(（":
-            if depth == 0:
-                opening = index
-            depth += 1
-        elif char in ")）" and depth:
-            depth -= 1
-            if depth == 0:
-                parenthetical_ends[opening] = index + 1
-    return depths, parenthetical_ends
-
-
-def clean_verdict_label(raw_label):
-    while suffix := ACTUAL_SUFFIX.search(raw_label) or EXPECTED_SUFFIX.search(raw_label):
-        raw_label = raw_label[:suffix.start()]
-    return raw_label
-
-
-def plain_verdict_label(raw_label):
-    label = criterion_label(raw_label)
-    prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
-    if prefix:
-        label = criterion_label(label[prefix.end():])
-    return label, prefix
-
-
-def filter_expected_verdicts(text, verdicts, depths, trailing, alias_index=None):
-    classified = []
-    has_explicit_actual = trailing is not None
-    seen_non_expected = False
-    for verdict in verdicts:
-        start = verdict.start("outcome")
-        if depths[start]:
-            continue
-        prefix = text[:start]
-        has_explicit_actual = has_explicit_actual or ACTUAL_SUFFIX.search(prefix) is not None
-        before = re.sub(r"(?:->|[—–:：=|→]|-\s|\s)+$", "", prefix)
-        expected = EXPECTED_TAG.search(before)
-        if expected and alias_index is not None:
-            label, _ = plain_verdict_label(clean_verdict_label(before))
-            if label in alias_index:
-                expected = None
-        if expected is None:
-            seen_non_expected = True
-            classified.append((verdict, False))
-            continue
-        if before[expected.start():].lstrip().startswith(tuple(",，;；:：()（）—–-")):
-            continue
-        name = before[:expected.start()]
-        label = criterion_label(name) if alias_index is None else plain_verdict_label(name)[0]
-        if label and not seen_non_expected:
-            classified.append((verdict, True))
-    return [verdict for verdict, soft_expected in classified if not soft_expected or not has_explicit_actual]
-
-
-def trailing_parenthetical_verdict(text, parenthetical_ends):
-    end = len(text.rstrip().rstrip(".。!！;；").rstrip())
-    for opening, closing in parenthetical_ends.items():
-        if closing == end:
-            clause = text[opening + 1:closing - 1].strip()
-            if verdict := re.match(
-                r"(?:result|status|outcome|验收|驗收|结果|結果|状态|狀態|结论|結論)\s*[:：=]\s*"
-                r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?!\w)", clause, re.IGNORECASE,
-            ):
-                return opening, text[:opening].strip(), disposition(verdict, clause), verdict, clause
-    return None
-
-
-def checked_verdict(title):
-    punctuation = ".。!！;；"
-    note_delimiters = ("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")
-    depths, parenthetical_ends = parenthetical_positions(title)
-    trailing = trailing_parenthetical_verdict(title, parenthetical_ends)
-    whitespace_pass = None
-    verdicts = filter_expected_verdicts(title, CHECKBOX_VERDICT.finditer(title), depths, trailing)
-
-    for verdict in reversed(verdicts):
-        raw_label = title[:verdict.start()]
-        if (trailing is not None and trailing[2] not in POSITIVE_VERDICTS
-                and disposition(verdict, title) in POSITIVE_VERDICTS):
-            continue
-        remainder = title[verdict.end():]
-        note = remainder.strip()
-        note_start = len(title) - len(remainder.lstrip())
-        trailing_note = trailing is not None and note_start == trailing[0]
-        terminal = not note.rstrip(punctuation).strip()
-        outcome = verdict["outcome"].upper()
-        if verdict["separator"].isspace():
-            closing = parenthetical_ends.get(note_start)
-            parenthetical = (not trailing_note and closing is not None
-                             and not title[closing:].strip().rstrip(punctuation).strip())
-            punctuated = note.startswith((":", "：", "—", "–", ";", "；")) or remainder.startswith(" - ")
-            if outcome == "PASS":
-                if whitespace_pass is None and (parenthetical or punctuated):
-                    whitespace_pass = (clean_verdict_label(raw_label).strip(), outcome)
-                continue
-            valid = outcome in {"FAIL", "N/A", "USER_ACCEPTED"} and (parenthetical or punctuated or terminal)
-        else:
-            valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
-        if valid:
-            return clean_verdict_label(raw_label).strip(), disposition(verdict, title)
-    if whitespace_pass is not None:
-        return whitespace_pass
-    return trailing[1:3] if trailing is not None else (title, "PASS")
-
-
-def table_disposition(cell, notes):
-    while outer := re.fullmatch(r"([`*_]+)(.+?)\1", cell):
-        cell = outer[2].strip()
-    formatted = FORMATTED_VERDICT.match(cell)
-    if formatted and formatted[1] == formatted[3][::-1]:
-        cell = formatted[2] + cell[formatted.end():]
-    verdict = VERDICT.match(cell)
-    if verdict and not verdict["label"]:
-        return disposition(verdict, " ".join([cell, *notes]))
-    return None
-
-
-def acceptance_items(section, *, tables_only=False):
-    """Yield each criterion, its inline outcome and any explicit table scope."""
-    headings = []
-    lines = list(re.finditer(r"(?m)^.*$", section))
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        heading = re.match(r"^ {0,3}(#{1,6}) +(.+)$", line[0])
-        if heading:
-            push_acceptance_heading(headings, len(heading[1]), heading[2])
-        pre_acceptance = any(pre for _, _, pre in headings)
-        bullet = re.match(r" *(?:[-*+] |([0-9]+)[.)] )(.+)$", line[0])
-        if bullet and not tables_only and not pre_acceptance:
-            value = bullet[2].strip()
-            checkbox = re.match(r"\[([ xX])\]\s*", value)
-            title = value[checkbox.end():] if checkbox else value
-            outcome = None
-            if checkbox:
-                if checkbox[1] == " ":
-                    outcome = "UNCHECKED"
-                else:
-                    title, outcome = checked_verdict(title)
-            aliases = {criterion_label(title)} - {""}
-            if bullet[1]:
-                aliases.add(bullet[1])
-            yield line.start(), line.end(), None, aliases, outcome, False, False, False
-        elif index + 1 < len(lines):
-            headers = [criterion_label(cell) for cell in table_cells(line[0])]
-            separator = table_cells(lines[index + 1][0])
-            if headers and len(headers) == len(separator) and all(
-                re.fullmatch(r":?-{3,}:?", cell) for cell in separator
-            ):
-                id_columns = [i for i, header in enumerate(headers) if header in {
-                    "id", "#", "number", "编号", "編號", "序号", "序號",
-                }]
-                title_columns = [i for i, header in enumerate(headers) if header in {
-                    "name", "title", "criterion", "criteria", "acceptance", "acceptance criterion",
-                    "名称", "名稱", "验收", "驗收", "验收项", "驗收項", "验收标准", "驗收標準",
-                }]
-                if not id_columns and not title_columns:
-                    title_columns = [0]
-                result_columns = [i for i, header in enumerate(headers) if header in {
-                    "result", "status", "outcome", "结果", "結果", "状态", "狀態", "结论", "結論",
-                }]
-                reason_columns = [i for i, header in enumerate(headers) if header in {
-                    "reason", "basis", "justification", "note", "notes",
-                    "理由", "原因", "备注", "備註", "说明", "說明",
-                }]
-                labeled_table = not pre_acceptance and (
-                    any(labeled for _, labeled, _ in headings)
-                    or any(acceptance_heading(header) for header in headers)
-                )
-                index += 2
-                while index < len(lines) and (cells := table_cells(lines[index][0])):
-                    row = lines[index]
-                    explicit_id = next((label for i in id_columns if i < len(cells)
-                                        and (label := criterion_label(cells[i]))), None)
-                    aliases = {criterion_label(cells[i]) for i in title_columns if i < len(cells)} - {""}
-                    outcome = None
-                    notes = [cells[i] for i in reason_columns if i < len(cells)]
-                    for column in result_columns:
-                        if column < len(cells) and (outcome := table_disposition(cells[column], notes)):
-                            break
-                    labeled = not pre_acceptance and (
-                        labeled_table or any(ACCEPTANCE_ROW_LABEL.match(alias)
-                                             for alias in aliases | {explicit_id or ""})
-                    )
-                    yield row.start(), row.end(), explicit_id, aliases, outcome, labeled, bool(result_columns), pre_acceptance
-                    index += 1
-                continue
-        index += 1
-
-
-def acceptance_lines(documents):
-    offset = 0
-    for document in documents:
-        headings = []
-        for raw_line in document.splitlines(keepends=True):
-            start = offset
-            offset += len(raw_line)
-            heading = re.match(r"^ {0,3}(#{1,6}) +(.+)$", raw_line.rstrip("\r\n"))
-            if heading:
-                push_acceptance_heading(headings, len(heading[1]), heading[2])
-            if not any(pre for _, _, pre in headings):
-                yield start, raw_line
-        offset += 1
-
-
-def accepted(data, states):
-    if any(state.get("acceptance_status") in {"complete", "accepted", "user_accepted", "abandoned"}
-           and any(state.get(key) for key in ("acceptance_reference", "acceptance_ref", "acceptance_owner", "owner"))
-           for state in states):
-        return True
-    body = data.get("body") or ""
-    headings = list(re.finditer(r"(?m)^ *(#{1,6}) +(.+)$", body))
-    slot_verdict = {}
-    slot_explicit_id = {}
-    id_index = {}
-    alias_index = {}
-    ambiguous_slots = set()
-
-    def register_slot(key, explicit_id, aliases):
-        slot_verdict.setdefault(key, "PENDING")
-        slot_explicit_id[key] = explicit_id
-        if explicit_id is not None:
-            id_index.setdefault(explicit_id, set()).add(key)
-            alias_index.setdefault(explicit_id, set()).add(key)
-        for alias in aliases:
-            alias_index.setdefault(alias, set()).add(key)
-
-    def record_outcome(key, outcome):
-        if outcome is not None:
-            slot_verdict[key] = outcome
-            ambiguous_slots.discard(key)
-
-    inline_by_start = {}
-    last_criterion = 0
-    unstructured = False
-    body_scope = []
-    for index, heading in enumerate(headings):
-        push_acceptance_heading(body_scope, len(heading[1]), heading[2])
-        if not body_acceptance_heading(heading[2]) or any(pre for _, _, pre in body_scope):
-            continue
-        end = next((other.start() for other in headings[index + 1:]
-                    if len(other[1]) <= len(heading[1])), len(body))
-        start = heading.end()
-        section = body[start:end]
-        entries = [item for item in acceptance_items(section) if not item[-1]]
-        if not entries and section.strip():
-            unstructured = True
-            for line in re.finditer(r"(?m)^.+$", section):
-                if line[0].strip() and not positive_summary(line[0]):
-                    last_criterion = max(last_criterion, start + line.end())
-        for item_start, item_end, explicit_id, aliases, outcome, _, _, _ in entries:
-            if outcome == "UNCHECKED":
-                return False
-            key = start + item_start
-            register_slot(key, explicit_id, aliases)
-            inline_by_start[key] = outcome
-            last_criterion = max(last_criterion, start + item_end)
-
-    def record_table(rows):
-        pre_existing = set(slot_verdict)
-        labeled_ids = {explicit_id for _, explicit_id, _, _, labeled, _ in rows
-                       if explicit_id is not None and labeled}
-        seen_in_table = set()
-        table_ambiguous = set()
-        table_outcomes = {}
-
-        def matching_aliases(aliases):
-            return set().union(*(alias_index.get(alias, ()) for alias in aliases))
-
-        def row_order(row):
-            idless = row[1] is None
-            return idless, idless and len(matching_aliases(row[2]) & pre_existing) > 1
-
-        for start, explicit_id, aliases, outcome, labeled, has_results in sorted(rows, key=row_order):
-            if explicit_id is not None:
-                matches = id_index.get(explicit_id, set())
-                if not matches:
-                    matches = {slot for slot in alias_index.get(explicit_id, ())
-                               if slot_explicit_id[slot] is None}
-                new_key = f"id:{explicit_id}"
-                can_create = labeled or explicit_id in labeled_ids
-            else:
-                raw_matches = matching_aliases(aliases)
-                pre_matches = raw_matches & pre_existing
-                matches = pre_matches if len(pre_matches) > 1 else raw_matches - seen_in_table
-                new_key = f"row:{start}"
-                can_create = (labeled or bool(raw_matches & seen_in_table)) and (bool(aliases) or outcome is not None)
-            if has_results and outcome is None:
-                outcome = "PENDING"
-            if len(matches) == 1:
-                key = next(iter(matches))
-            elif matches:
-                if outcome not in POSITIVE_VERDICTS and (outcome is not None or labeled):
-                    table_ambiguous.update(matches)
-                continue
-            elif can_create:
-                key = new_key
-            else:
-                continue
-            if explicit_id is not None or key not in slot_verdict:
-                register_slot(key, explicit_id, aliases)
-            seen_in_table.add(key)
-            if outcome is not None:
-                table_outcomes.setdefault(key, []).append(outcome)
-        for key, outcomes in table_outcomes.items():
-            combined = next((result for result in ("FAIL", "UNJUSTIFIED_N/A", "PENDING") if result in outcomes),
-                            outcomes[-1])
-            record_outcome(key, combined)
-        ambiguous_slots.update(table_ambiguous)
-
-    summary = None
-
-    def apply_positive_summary(outcome):
-        nonlocal summary
-        summary = outcome
-        for key in inline_by_start:
-            if slot_verdict[key] == "PENDING":
-                slot_verdict[key] = outcome
-
-    comments = list(issue_comments(data))
-    comment_tables = {}
-    continuation_rows = set()
-    offset = len(body) + 1
-    for comment in comments:
-        next_row_start = None
-        for start, end, explicit_id, aliases, outcome, labeled, has_results, pre in acceptance_items(
-            comment, tables_only=True,
-        ):
-            if pre:
-                next_row_start = None
-                continue
-            row_start = offset + start
-            if start != next_row_start:
-                rows = []
-                comment_tables[row_start] = rows
-            else:
-                continuation_rows.add(row_start)
-            rows.append((row_start, explicit_id, aliases, outcome, labeled, has_results))
-            next_row_start = end + 1
-        offset += len(comment) + 1
-
-    for start, raw_line in acceptance_lines([body, *comments]):
-        if start in continuation_rows:
-            continue
-        if start in comment_tables:
-            record_table(comment_tables[start])
-            continue
-        if start in inline_by_start:
-            record_outcome(start, inline_by_start[start])
-            continue
-        after_criteria = start >= last_criterion
-        line = raw_line.strip().strip(" >*_`")
-        if positive_summary(line):
-            if after_criteria:
-                apply_positive_summary("PASS")
-            continue
-        if re.search(r"(?:验收|驗收).*(?:尚未|没有|沒有|未|不)\s*全部(?:通过|通過)"
-                     r"|(?:not all acceptance|acceptance(?: criteria)?[^.]*\bnot\b)[^.]*\bpassed\b",
-                     line, re.IGNORECASE):
-            summary = "FAIL"
-            continue
-        depths, parenthetical_ends = parenthetical_positions(line)
-        trailing = trailing_parenthetical_verdict(line, parenthetical_ends)
-        tokens = filter_expected_verdicts(line, VERDICT_TOKEN.finditer(line), depths, trailing, alias_index)
-        if not tokens and trailing is None:
-            continue
-        first = tokens[0] if tokens else None
-        first_prefix = line[:first.start()] if first is not None else ""
-        candidates = []
-        if first is not None:
-            candidates.append((clean_verdict_label(first_prefix), first, disposition(first, line)))
-            delimited = {match.start("outcome"): match for match in DELIMITED_VERDICT.finditer(line, first.end())}
-            for token in tokens[1:]:
-                later = delimited.get(token.start())
-                if later is None and ACTUAL_SUFFIX.search(line[:token.start()]):
-                    later = token
-                if later is None:
-                    continue
-                note = line[later.end():].strip()
-                if (not note.rstrip(".。!！;；")
-                        or note.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；"))):
-                    candidates.append((clean_verdict_label(line[:later.start()]), later, disposition(later, line)))
-        if trailing is not None:
-            candidates.append((clean_verdict_label(trailing[1]), trailing[3], trailing[2]))
-
-        first_is_delimited = re.search(r"(?:->|[—–:：=|→]|-\s)\s*$", first_prefix)
-        registered = None
-        for raw_label, candidate, outcome in candidates:
-            label, prefix = plain_verdict_label(raw_label)
-            matches = alias_index.get(label, set())
-            selection = (label, prefix, matches, outcome)
-            is_trailing = trailing is not None and candidate is trailing[3]
-            if matches:
-                registered = selection
-            if candidate is first or first is None:
-                fallback = selection
-            elif not first_is_delimited:
-                candidate_start = trailing[0] if is_trailing else candidate.start()
-                gap = line[first.end():candidate_start].strip()
-                unpunctuated_prose = not gap.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；", ".", "。"))
-                if unpunctuated_prose and (
-                    not gap or outcome not in POSITIVE_VERDICTS
-                    or re.fullmatch(r"(?:或|or|/)\s*(?:PASS|FAIL|USER_ACCEPTED|N/A)", gap, re.IGNORECASE)
-                ):
-                    fallback = selection
-        selected = registered or fallback
-        if (trailing is not None and trailing[2] not in POSITIVE_VERDICTS
-                and selected[3] in POSITIVE_VERDICTS):
-            selected = (*selected[:3], trailing[2])
-        label, prefix, matches, outcome = selected
-        if len(matches) == 1:
-            record_outcome(next(iter(matches)), outcome)
-        elif matches:
-            if outcome not in POSITIVE_VERDICTS:
-                ambiguous_slots.update(matches)
-        elif prefix and label:
-            key = f"label:{label}"
-            register_slot(key, None, {label})
-            record_outcome(key, outcome)
-        elif prefix:
-            if after_criteria and outcome in {"PASS", "USER_ACCEPTED"}:
-                apply_positive_summary(outcome)
-            elif after_criteria or outcome == "FAIL":
-                summary = outcome
-        elif outcome == "FAIL":
-            return False
-
-    invalid = {"FAIL", "UNJUSTIFIED_N/A", "PENDING"}
-    if ambiguous_slots or summary in invalid or invalid.intersection(slot_verdict.values()):
-        return False
-    if summary in {"PASS", "USER_ACCEPTED"}:
-        return True
-    if unstructured:
-        return False
-    return bool(slot_verdict) and all(verdict in POSITIVE_VERDICTS for verdict in slot_verdict.values())
 
 
 CACHE_NAMES = {".venv", ".pytest_cache", "__pycache__", ".ruff_cache", ".mypy_cache", "node_modules"}
@@ -1230,7 +684,7 @@ class TicketCleanup:
         self.root, self.repo = repo_identity(args)
         self.archive_cache = {}
         self.roots = [Path(path).expanduser().resolve() for path in args.worktree_root + args.evidence_root]
-        self.ledger = Path(args.ledger_dir or state_home() / "post-close-cleanup" / "tickets"
+        self.ledger = Path(args.ticket_ledger_dir or state_home() / "post-close-cleanup" / "tickets"
                            / self.repo.replace("/", "__")).expanduser().resolve()
         if any(intersects(root, self.ledger) for root in self.roots + [self.root]):
             raise CleanupError("ledger directory must be outside the repository and candidate roots")
@@ -1317,30 +771,6 @@ class TicketCleanup:
                         registered.add(path)
         return registered, related
 
-    def issues(self):
-        numbers = set(self.args.issue)
-        if self.args.reconcile:
-            candidates = set()
-            for values, _, _ in self.records.values():
-                candidates.update(values)
-            for path in self.worktrees:
-                if path not in {self.root, self.primary}:
-                    candidates.update(self.worktree_numbers(path))
-            for root in self.roots:
-                for path in walk(root):
-                    if path != root and path.is_dir():
-                        candidates.update(self.path_numbers(path))
-            if self.ledger.is_dir():
-                for path in self.ledger.glob("issue-*.json"):
-                    match = re.fullmatch(r"issue-(\d+)\.json", path.name)
-                    if match:
-                        candidates.add(int(match[1]))
-            for issue in candidates:
-                path = self.ledger / f"issue-{issue}.json"
-                if not path.exists() or read_json(path).get("status") != "completed":
-                    numbers.add(issue)
-        return sorted(numbers)
-
     def static_reason(self, path, protected_refs, issue, *, cache_link=False):
         if not cache_link and symlinked(path):
             return "symlink_path"
@@ -1369,7 +799,7 @@ class TicketCleanup:
                          "--ignored=matching", "-z")
         return [line for line in output.split("\0") if line]
 
-    def git_reason(self, path, abandoned=False):
+    def git_reason(self, path):
         if "locked" in self.worktrees.get(path, {}):
             return "active_or_service_referenced"
         try:
@@ -1380,8 +810,6 @@ class TicketCleanup:
             return "dirty_or_untracked_worktree"
         if any(not self.allowed_ignored(entry[3:].rstrip("/")) for entry in entries):
             return "protected_or_unknown_ignored_files"
-        if abandoned:
-            return None
         try:
             head = checked("git", "-C", path, "rev-parse", "HEAD").strip()
             remotes = checked("git", "-C", self.root, "for-each-ref",
@@ -1409,13 +837,9 @@ class TicketCleanup:
             return None
         return next((parent for parent in path.parents if self.is_worktree(parent)), None)
 
-    def path_plan(self, paths, previous, related, rules):
+    def path_plan(self, paths, previous, rules):
         outcomes = {}
         copy_contexts = {}
-        abandoned = any(state.get("acceptance_status") == "abandoned"
-                        and any(state.get(key) for key in ("acceptance_reference", "acceptance_ref",
-                                                           "acceptance_owner", "owner"))
-                        for state, _ in related)
 
         def assess(path, cache=False, copy_root=None):
             if path in outcomes:
@@ -1466,7 +890,7 @@ class TicketCleanup:
                 return "retained"
 
             if is_worktree:
-                reason = self.git_reason(path, abandoned)
+                reason = self.git_reason(path)
                 if reason is None:
                     caches = self.cache_roots(path)
                     if rules.contains_boundary(path) or any(
@@ -1482,7 +906,7 @@ class TicketCleanup:
                 if reason is None and path not in self.worktrees:
                     reason = "unregistered_worktree"
                 outcomes[path] = retained(reason) if reason else {
-                    "status": "eligible", "kind": "worktree", "abandoned": abandoned,
+                    "status": "eligible", "kind": "worktree",
                 }
             elif path.is_dir():
                 cache = cache or path.name in CACHE_NAMES
@@ -1529,7 +953,7 @@ class TicketCleanup:
                                 capture_output=True)
         return result.returncode == 0 and path.read_bytes() == result.stdout
 
-    def remove(self, path, kind, rules, *, abandoned=False, copy_context=(None, False)):
+    def remove(self, path, kind, rules, *, copy_context=(None, False)):
         if self.owning_worktree(path) is not None:
             raise CleanupError("covered_by_worktree")
         if kind != "worktree" and self.is_worktree(path):
@@ -1538,7 +962,7 @@ class TicketCleanup:
             raise CleanupError("candidate became active")
         caches = []
         if kind == "worktree":
-            if reason := self.git_reason(path, abandoned):
+            if reason := self.git_reason(path):
                 raise CleanupError(reason)
             caches = self.cache_roots(path)
         copy_root, cache = copy_context
@@ -1646,7 +1070,7 @@ class TicketCleanup:
         paths.update(normalized(path) for path in old.get("paths", {})
                      if old["paths"][path]["status"] in {"freed", "already_freed", "failed", "eligible"})
         data = issue_data(self.args, self.repo, issue)
-        report = {"issue": issue, "repo": self.repo, "host": self.args.host_label,
+        report = {"issue": issue, "issue_state": data.get("state"), "repo": self.repo, "host": self.args.host_label,
                   "timestamp": iso_now(), "paths": {}, "reclaimed_logical_bytes": 0,
                   "deduped_logical_bytes": 0, "container_free_delta_bytes": 0,
                   "status": "preview" if not self.args.apply else "completed",
@@ -1658,17 +1082,13 @@ class TicketCleanup:
                     "dedupe_history"):
             if key in old:
                 report[key] = old[key]
-        reason = None
-        if data.get("state") != "CLOSED":
+        if self.args.apply and report["issue_state"] != "CLOSED":
             reason = "issue_not_closed"
-        elif not accepted(data, [state for state, _ in related]):
-            reason = "acceptance_incomplete_or_premature_close"
-        if reason:
             prior = old.get("paths", {})
             report.update(status="retained", reason=reason, paths={
                 str(path): ({**prior[str(path)], "status": "already_freed"}
                             if prior.get(str(path), {}).get("status") in {"freed", "already_freed"}
-                            and not path.exists() else retained(reason))
+                            and not path.exists() and not symlinked(path) else retained(reason))
                 for path in sorted(paths)
             })
         else:
@@ -1683,9 +1103,13 @@ class TicketCleanup:
                 else:
                     protected_refs.update(path for path in references(content) if path.is_file())
             rules = TicketPathRules(self, issue, related, protected_refs, paths)
-            plan, copy_contexts = self.path_plan(paths, old.get("paths", {}), related, rules)
+            plan, copy_contexts = self.path_plan(paths, old.get("paths", {}), rules)
             report["paths"] = {str(path): result for path, result in plan.items()}
-            if self.args.apply:
+            if not self.args.apply:
+                eligible = {path for path, result in plan.items() if result["status"] == "eligible"}
+                report["eligible_logical_bytes"] = sum(logical_size(path) for path in eligible
+                                                       if not eligible.intersection(path.parents))
+            else:
                 before = filesystem_free(self.root)
                 # Persist the plan before side effects and checkpoint completed paths.
                 report["status"] = "partial"
@@ -1704,7 +1128,6 @@ class TicketCleanup:
                             raise CleanupError("contains_failed_children")
                         size = logical_size(path)
                         self.remove(path, result["kind"], rules,
-                                    abandoned=result.get("abandoned", False),
                                     copy_context=copy_contexts.get(path, (None, False)))
                         result.update(status="freed", logical_bytes=size)
                         for child in covered.get(str(path), []):
@@ -2111,34 +1534,32 @@ class SessionInventory:
             raise CleanupError("unrecognized thread history schema")
 
     def report(self):
+        candidates = {
+            uuid: {"preview_last_activity_at": self.activity[uuid], "rollout_path": self.original_paths[uuid]}
+            for uuid, reasons in self.reasons.items() if not reasons
+        }
+        candidate_paths = set()
+        for uuid in candidates:
+            try:
+                candidate_paths.update(residue_paths(self.home, uuid, self.original_paths[uuid]))
+            except OSError:
+                continue
+        candidate_rollout_bytes = 0
+        for path in candidate_paths:
+            try:
+                candidate_rollout_bytes += path.lstat().st_size
+            except OSError:
+                continue
         return {
             "codex_home": str(self.home), "now_epoch": self.now,
             "inactive_seconds": self.inactive_seconds,
-            "candidates": {
-                uuid: {"preview_last_activity_at": self.activity[uuid],
-                       "rollout_path": self.original_paths[uuid]}
-                for uuid, reasons in self.reasons.items() if not reasons
-            },
+            "candidates": candidates,
+            "candidate_rollout_bytes": candidate_rollout_bytes,
             "retained": {
                 uuid: {"last_activity_at": self.activity[uuid], "reasons": reasons}
                 for uuid, reasons in self.reasons.items() if reasons
             },
         }
-
-
-def authorization(args):
-    if not args.auth_record:
-        return None
-    try:
-        record = read_json(args.auth_record)
-        if not isinstance(record, dict) or record.get("authorized") is not True:
-            return None
-        keys = ("authorization_id", "authorized_by", "authorized_at")
-        if not all(isinstance(record.get(key), str) and record[key].strip() for key in keys):
-            return None
-        return {key: record[key] for key in keys}
-    except (OSError, ValueError):
-        return None
 
 
 def preview_candidates(path, home):
@@ -2343,7 +1764,7 @@ def load_pending_homes(pending_file, latest):
     return {str(normalized(home)): pending_residue(previous, Path(home))}
 
 
-def apply_sessions(args, home, now, auth, ledger):
+def apply_sessions(args, home, now, ledger):
     target = ledger / f"run-{time.time_ns()}.json"
     latest = ledger / "latest.json"
     pending_file = ledger / "pending-residues.json"
@@ -2354,10 +1775,7 @@ def apply_sessions(args, home, now, auth, ledger):
         report = inventory.report()
         candidates = preview_candidates(args.from_preview, home) if args.from_preview else report["candidates"]
         selected = candidates.keys() if args.from_preview else candidates.keys() | pending.keys()
-        report.update(status="partial", timestamp=iso_now(), requirement_id=args.requirement_id,
-                      authorization_id=None, results={}, container_free_delta_bytes=0)
-        if auth:
-            report.update(auth)
+        report.update(status="partial", timestamp=iso_now(), results={}, container_free_delta_bytes=0)
         before = filesystem_free(home)
         atomic_json(pending_file, homes)
         atomic_json(target, report)
@@ -2389,126 +1807,20 @@ def apply_sessions(args, home, now, auth, ledger):
         return report, int(partial)
 
 
-def session_plist(args, home, ledger):
-    script = Path(__file__).resolve()
-    codex = Path(shutil.which(args.codex_bin) or args.codex_bin).expanduser().absolute()
-    if not codex.is_file():
-        raise CleanupError("cannot resolve the Codex executable for launchd")
-    if not args.auth_record:
-        raise CleanupError("launchd requires an explicit authorization record path")
-    command = [sys.executable, str(script), "codex-sessions", "--apply", "--require-auth", "--json",
-               "--codex-home", str(home), "--codex-bin", str(codex), "--ledger-dir", str(ledger),
-               "--inactive-days", str(args.inactive_days), "--auth-record",
-               str(normalized(args.auth_record))]
-    if args.requirement_id:
-        command.extend(["--requirement-id", args.requirement_id])
-    for root in args.handoff_root:
-        command.extend(["--handoff-root", str(normalized(root))])
-    path = os.environ.get("PATH", os.defpath) + ":/usr/sbin:/sbin"
-    label = args.label
-    return {"Label": label, "ProgramArguments": command, "WorkingDirectory": str(script.parent),
-            "StartCalendarInterval": {"Hour": args.hour, "Minute": args.minute},
-            "EnvironmentVariables": {"PATH": path},
-            "StandardOutPath": str(ledger / "launchd.stdout.log"),
-            "StandardErrorPath": str(ledger / "launchd.stderr.log")}
-
-
-def launchd(args, home, ledger):
-    label = args.label
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", label):
-        raise CleanupError("invalid launchd label")
-    if not 0 <= args.hour <= 23 or not 0 <= args.minute <= 59:
-        raise CleanupError("invalid launchd calendar time")
-    path = normalized(args.plist_dir) / f"{label}.plist"
-    payload = session_plist(args, home, ledger) if args.install_launchd else None
-    report = {"label": label, "plist_path": str(path), "dry_run": args.dry_run}
-    if args.dry_run:
-        if payload:
-            report["plist"] = payload
-        return report, 0
-    if sys.platform != "darwin":
-        raise CleanupError("launchd management requires macOS")
-    if symlinked(path):
-        raise CleanupError("launchd plist path must not traverse symlinks")
-    domain = f"gui/{os.getuid()}"
-    service = f"{domain}/{label}"
-    state = run("launchctl", "print", service)
-    loaded = state.returncode == 0
-    existing = path.read_bytes() if path.is_file() else None
-    if args.launchd_status:
-        report.update(installed=existing is not None, loaded=loaded,
-                      launchctl_output=state.stdout if loaded else state.stderr)
-        return report, 0
-    if existing:
-        configured = plistlib.loads(existing)
-        program = configured.get("ProgramArguments", [])
-        if configured.get("Label") != label or len(program) < 3 or (
-            Path(program[1]).name != Path(__file__).name or program[2] != "codex-sessions"
-        ):
-            raise CleanupError("the plist is not owned by this cleanup skill")
-    elif loaded:
-        raise CleanupError("the launchd label is in use without a managed plist")
-    if args.uninstall_launchd:
-        if loaded:
-            checked("launchctl", "bootout", service)
-        path.unlink(missing_ok=True)
-        return {**report, "installed": False, "loaded": False}, 0
-
-    new = plistlib.dumps(payload)
-    if existing == new and loaded:
-        return {**report, "installed": True, "loaded": True}, 0
-    if loaded:
-        checked("launchctl", "bootout", service)
-    ledger.mkdir(parents=True, exist_ok=True)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        atomic_bytes(path, new)
-        checked("launchctl", "bootstrap", domain, path)
-    except (OSError, CleanupError):
-        if existing:
-            atomic_bytes(path, existing)
-            if loaded:
-                checked("launchctl", "bootstrap", domain, path)
-        else:
-            path.unlink(missing_ok=True)
-        raise
-    return {**report, "installed": True, "loaded": True}, 0
-
-
-def atomic_bytes(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
-        tmp = Path(stream.name)
-        try:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
-
-
 def run_sessions(args):
     home = Path(args.codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
-    ledger = Path(args.ledger_dir or state_home() / "post-close-cleanup/codex-sessions").expanduser().resolve()
+    ledger = Path(args.session_ledger_dir or state_home() / "post-close-cleanup/codex-sessions").expanduser().resolve()
     if args.inactive_days < 1:
         raise CleanupError("inactive days must be positive")
     if intersects(home, ledger):
         raise CleanupError("session ledger must be outside the Codex home")
-    if args.install_launchd or args.uninstall_launchd or args.launchd_status:
-        return launchd(args, home, ledger)
-    if args.dry_run:
-        raise CleanupError("--dry-run is for launchd management")
     now = args.now_epoch if args.now_epoch is not None else time.time()
     if not math.isfinite(now) or now <= 0:
         raise CleanupError("current time must be a positive finite epoch")
     if args.apply:
         if args.preview_out:
             raise CleanupError("--preview-out requires preview mode")
-        auth = authorization(args)
-        if args.require_auth and not auth:
-            return {"status": "retained", "reason": "authorization_required",
-                    "requirement_id": args.requirement_id, "authorization_id": None}, 1
-        return apply_sessions(args, home, now, auth, ledger)
+        return apply_sessions(args, home, now, ledger)
     inventory = SessionInventory(home, now, args.inactive_days, args.handoff_root)
     report = inventory.report()
     if args.preview_out:
@@ -2519,60 +1831,61 @@ def run_sessions(args):
     return report, 0
 
 
+def add_apply_mode(command):
+    mode = command.add_mutually_exclusive_group()
+    mode.add_argument("--apply", dest="apply", action="store_true")
+    mode.add_argument("--preview", dest="apply", action="store_false")
+
+
+def add_ticket_options(command):
+    command.add_argument("--issue", type=int, action="append", required=True)
+    command.add_argument("--repo")
+    command.add_argument("--repo-root")
+    command.add_argument("--worktree-root", action="append", default=[])
+    command.add_argument("--evidence-root", action="append", default=[])
+    command.add_argument("--ticket-ledger-dir", "--ledger-dir")
+    command.add_argument("--protected-path", action="append", default=[])
+    command.add_argument("--protected-glob", action="append", default=[])
+    command.add_argument("--launchd-dir", action="append")
+    command.add_argument("--archive-manifest")
+    command.add_argument("--dedupe-min-bytes", type=int, default=65536)
+    command.add_argument("--issue-fixtures")
+    command.add_argument("--gh-bin", default=os.environ.get("POST_CLOSE_CLEANUP_GH_BIN", "gh"))
+    command.add_argument("--host-label", default=socket.gethostname().split(".")[0])
+
+
+def add_session_options(command):
+    command.add_argument("--codex-home")
+    command.add_argument("--handoff-root", action="append", default=[])
+    command.add_argument("--inactive-days", type=int, default=15)
+    command.add_argument("--now-epoch", type=float)
+    command.add_argument("--preview-out")
+
+
 def arg_parser():
     parser = ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    ticket = commands.add_parser("ticket", help="clean verified closed tickets", allow_abbrev=False)
-    ticket.add_argument("--config", type=Path)
-    ticket.add_argument("--json", action="store_true")
-    mode = ticket.add_mutually_exclusive_group()
-    mode.add_argument("--apply", dest="apply", action="store_true")
-    mode.add_argument("--preview", dest="apply", action="store_false")
-    ticket.add_argument("--issue", type=int, action="append", default=[])
-    ticket.add_argument("--reconcile", action="store_true")
-    ticket.add_argument("--repo")
-    ticket.add_argument("--repo-root")
-    ticket.add_argument("--worktree-root", action="append", default=[])
-    ticket.add_argument("--evidence-root", action="append", default=[])
-    ticket.add_argument("--ledger-dir")
-    ticket.add_argument("--protected-path", action="append", default=[])
-    ticket.add_argument("--protected-glob", action="append", default=[])
-    ticket.add_argument("--launchd-dir", action="append")
-    ticket.add_argument("--archive-manifest")
-    ticket.add_argument("--dedupe-min-bytes", type=int, default=65536)
-    ticket.add_argument("--issue-fixtures")
-    ticket.add_argument("--gh-bin", default=os.environ.get("POST_CLOSE_CLEANUP_GH_BIN", "gh"))
-    ticket.add_argument("--host-label", default=socket.gethostname().split(".")[0])
+    ticket = commands.add_parser("ticket", help="preview or clean ticket work copies", allow_abbrev=False)
+    add_ticket_options(ticket)
+    add_apply_mode(ticket)
     ticket.add_argument("--comment-footer")
     ticket.add_argument("--no-writeback", action="store_true")
-    ticket.set_defaults(apply=False)
     sessions = commands.add_parser("codex-sessions", help="inspect inactive local Codex sessions", allow_abbrev=False)
-    sessions.add_argument("--config", type=Path)
-    sessions.add_argument("--json", action="store_true")
-    sessions.add_argument("--codex-home")
-    sessions.add_argument("--handoff-root", action="append", default=[])
-    sessions.add_argument("--inactive-days", type=int, default=15)
-    sessions.add_argument("--now-epoch", type=float)
+    add_session_options(sessions)
+    add_apply_mode(sessions)
     sessions.add_argument("--codex-bin", default="codex")
-    sessions.add_argument("--ledger-dir")
-    sessions.add_argument("--requirement-id")
-    sessions.add_argument("--auth-record")
-    sessions.add_argument("--require-auth", action="store_true")
+    sessions.add_argument("--session-ledger-dir", "--ledger-dir")
     sessions.add_argument("--from-preview")
-    sessions.add_argument("--preview-out")
-    session_mode = sessions.add_mutually_exclusive_group()
-    session_mode.add_argument("--apply", dest="apply", action="store_true")
-    session_mode.add_argument("--preview", dest="apply", action="store_false")
-    session_mode.add_argument("--install-launchd", action="store_true")
-    session_mode.add_argument("--uninstall-launchd", action="store_true")
-    session_mode.add_argument("--launchd-status", action="store_true")
-    sessions.set_defaults(apply=False)
-    sessions.add_argument("--plist-dir", default=str(Path.home() / "Library/LaunchAgents"))
-    sessions.add_argument("--label", default="io.agent-harness.post-close-cleanup.codex-sessions")
-    sessions.add_argument("--hour", type=int, default=4)
-    sessions.add_argument("--minute", type=int, default=15)
-    sessions.add_argument("--dry-run", action="store_true")
-    return parser, {"ticket": ticket, "codex-sessions": sessions}
+    check = commands.add_parser("check", help="preview ticket cleanup and inactive Codex sessions together",
+                                allow_abbrev=False)
+    add_ticket_options(check)
+    add_session_options(check)
+    check.add_argument("--session-ledger-dir")
+    for command in (ticket, sessions, check):
+        command.add_argument("--config", type=Path)
+        command.add_argument("--json", action="store_true")
+        command.set_defaults(apply=False)
+    return parser, {"ticket": ticket, "codex-sessions": sessions, "check": check}
 
 
 def parse_args(argv=None):
@@ -2584,16 +1897,22 @@ def parse_args(argv=None):
     config = read_json(args.config)
     if not isinstance(config, dict):
         raise CleanupError("config must be a JSON object")
-    cli_only = {"help", "config", "apply", "install_launchd", "uninstall_launchd",
-                "launchd_status", "dry_run"}
+    cli_only = {"help", "config", "apply"}
     actions = {action.dest: action for action in commands[args.command]._actions
                if action.dest not in cli_only}
+    supported = {action.dest for command in commands.values() for action in command._actions
+                 if action.dest not in cli_only} | {"ledger_dir"}
+    ledger_key = "session_ledger_dir" if args.command == "codex-sessions" else "ticket_ledger_dir"
     opts = {arg.partition("=")[0] for arg in argv if arg.startswith("--")}
     for key, value in config.items():
-        action = actions.get(key)
-        if action is None:
+        if key not in supported:
             raise CleanupError(f"unsupported config key: {key}")
-        if opts.intersection(action.option_strings):
+        if key == "ledger_dir":
+            if ledger_key in config:
+                continue
+            key = ledger_key
+        action = actions.get(key)
+        if action is None or opts.intersection(action.option_strings):
             continue
         if action.nargs == 0:
             valid = isinstance(value, bool)
@@ -2611,8 +1930,6 @@ def parse_args(argv=None):
 
 
 def run_tickets(args):
-    if not args.issue and not args.reconcile:
-        raise CleanupError("ticket requires --issue or --reconcile")
     if args.dedupe_min_bytes < 0:
         raise CleanupError("dedupe threshold must be nonnegative")
     if any(number < 1 for number in args.issue):
@@ -2623,7 +1940,7 @@ def run_tickets(args):
         raise CleanupError("host label must contain letters, digits, dots, underscores, or hyphens")
     worker = TicketCleanup(args)
     reports = []
-    for issue in worker.issues():
+    for issue in sorted(set(args.issue)):
         try:
             reports.append(worker.process(issue))
         except (CleanupError, OSError, ValueError) as error:
@@ -2634,15 +1951,29 @@ def run_tickets(args):
 def main():
     try:
         args = parse_args()
-        report, code = run_tickets(args) if args.command == "ticket" else run_sessions(args)
+        if args.command == "codex-sessions":
+            report, code = run_sessions(args)
+        else:
+            report, code = run_tickets(args)
+            if args.command == "check":
+                args.handoff_root = args.handoff_root or args.evidence_root
+                empty = {"candidates": {}, "retained": {}, "candidate_rollout_bytes": 0}
+                try:
+                    home = Path(args.codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+                    home = home.expanduser().resolve()
+                    if not args.codex_home and not home.exists():
+                        report["codex_sessions"] = {**empty, "codex_home": str(home), "status": "not_present"}
+                    else:
+                        report["codex_sessions"], _ = run_sessions(args)
+                except (CleanupError, OSError, ValueError) as error:
+                    report["codex_sessions"] = {**empty, "status": "partial", "error": str(error)}
+                    code = 1
     except UsageError as error:
         report, code = {"error": str(error)}, 2
     except (CleanupError, OSError, ValueError) as error:
         report, code = {"error": str(error)}, 1
     if "--json" in sys.argv or "args" in locals() and args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
-    elif "plist" in report:
-        sys.stdout.buffer.write(plistlib.dumps(report["plist"]))
     elif "error" in report:
         print(report["error"], file=sys.stderr)
     elif "tickets" in report:
@@ -2651,6 +1982,14 @@ def main():
                   f"({len(ticket.get('paths', {}))} paths)")
             for path, state in ticket.get("paths", {}).items():
                 print(f"  {state['status']}  {path}  {state.get('reason', '')}")
+        if "codex_sessions" in report:
+            sessions = report["codex_sessions"]
+            if sessions.get("status") == "partial":
+                print(f"Sessions — {sessions['error']}", file=sys.stderr)
+            elif sessions.get("status") == "not_present":
+                print("Sessions — Codex home is absent")
+            else:
+                print(f"Sessions — {len(sessions['candidates'])} candidates, {len(sessions['retained'])} retained")
     elif "candidates" in report:
         print(f"Sessions — {len(report['candidates'])} candidates, {len(report['retained'])} retained")
         for uuid, result in report.get("results", {}).items():
