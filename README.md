@@ -27,10 +27,9 @@
 agent_harness/
 ├── README.md
 ├── docs/decisions/     # 架构决策记录（ADR）
+├── evals/              # 考试脚本与判分指示；题目和答案在业务仓库
 └── skills/             # Skill 源文件，每个一个目录：SKILL.md、CHANGELOG.md
 ```
-
-计划中：`evals/`（评估框架与合成案例）。
 
 ## Skills
 
