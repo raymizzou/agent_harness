@@ -1990,3 +1990,71 @@ def test_checked_verdict_ignores_outcomes_inside_parentheses(tickets, checkbox):
     write_json(fixture, issue)
     cli(*args, "--issue", 42, "--apply", "--no-writeback")
     assert not worktree.exists()
+
+
+def test_plain_verdict_collision_between_id_and_name_requires_both_retests(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    results = "| ID | Result |\n| --- | --- |\n"
+    issue = {
+        "number": 42, "state": "CLOSED",
+        "body": "## 验收\n| ID | Name | Result |\n| --- | --- | --- |\n"
+                "| API | 鉴权 | PASS |\n| B | API | PASS |",
+        "comments": [{"body": "验收 API：FAIL"}, {"body": results + "| API | PASS |"}],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"].append({"body": results + "| B | PASS |"})
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+def test_idless_table_row_cannot_override_an_identified_row_in_the_same_table(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    issue = {
+        "number": 42, "state": "CLOSED", "body": "Task description",
+        "comments": [{"body": (
+            "## 验收\n| ID | Name | Platform | Result |\n| --- | --- | --- | --- |\n"
+            "| A | 启动检查 | Linux | FAIL |\n| | 启动检查 | macOS | PASS |"
+        )}],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"].append({"body": "| ID | Result |\n| --- | --- |\n| A | PASS |"})
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize("clause,freed", [
+    ("（结果：FAIL，服务未启动）", False),
+    ("(Result: N/A).", False),
+    ("（结果：N/A，纯文档）", True),
+], ids=["failure", "unjustified-na", "justified-na"])
+def test_checked_verdict_recognizes_trailing_parenthetical_result(tickets, clause, freed):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    issue = {
+        "number": 42, "state": "CLOSED", "body": f"## 验收\n- [x] 部署检查{clause}",
+        "comments": [],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.exists() == (not freed)
+    if not freed:
+        assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+        issue["comments"] = [{"body": "验收 部署检查：PASS"}]
+        write_json(fixture, issue)
+        cli(*args, "--issue", 42, "--apply", "--no-writeback")
+        assert not worktree.exists()

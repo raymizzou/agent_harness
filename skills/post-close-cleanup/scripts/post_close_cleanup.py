@@ -444,6 +444,15 @@ def checked_verdict(title):
             valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
         if valid:
             return title[:verdict.start()].strip(), disposition(verdict, title)
+    end = len(title.rstrip().rstrip(punctuation).rstrip())
+    for opening, closing in parenthetical_ends.items():
+        if closing == end:
+            clause = title[opening + 1:closing - 1].strip()
+            if verdict := re.match(
+                r"(?:result|status|outcome|验收|驗收|结果|結果|状态|狀態|结论|結論)\s*[:：=]\s*"
+                r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?!\w)", clause, re.IGNORECASE,
+            ):
+                return title[:opening].strip(), disposition(verdict, clause)
     return title, "PASS"
 
 
@@ -643,8 +652,7 @@ def accepted(data, states):
                 continue
             if explicit_id is not None or key not in slot_verdict:
                 register_slot(key, explicit_id, aliases)
-            if explicit_id is None:
-                seen_in_table.add(key)
+            seen_in_table.add(key)
             record_outcome(key, outcome)
             continue
         if start in inline_by_start:
@@ -670,9 +678,6 @@ def accepted(data, states):
         if prefix:
             label = criterion_label(label[prefix.end():])
         matches = alias_index.get(label, set())
-        id_matches = id_index.get(label, set())
-        if len(matches) > 1 and len(id_matches) == 1:
-            matches = id_matches
         if len(matches) == 1:
             record_outcome(next(iter(matches)), outcome)
         elif matches:
