@@ -1460,3 +1460,103 @@ os.execv({shutil.which('lsof')!r}, ["lsof", *args])
     else:
         assert len(trace.read_text().splitlines()) == 1
         assert all(not path.exists() and report[str(path)]["status"] == "freed" for path in candidates)
+
+
+@pytest.mark.parametrize("comment,freed", [
+    ("| Check | Status |\n| --- | --- |\n| Lint | PASS |", False),
+    ("| Check | Status |\n| --- | --- |\n| AC-1 | PASS |", True),
+    ("| Acceptance | Status |\n| --- | --- |\n| Deployment | PASS |", True),
+    ("## 验收\n| ID | Status |\n| --- | --- |\n| Deployment | PASS |", True),
+    ("## Acceptance\n| ID | Status |\n| --- | --- |\n| Deployment | FAIL |\n\n"
+     "All acceptance criteria passed.", False),
+    ("## Acceptance\n| ID | Status |\n| --- | --- |\n| Deployment | PASS |\n\n"
+     "## CI\n| Check | Status |\n| --- | --- |\n| Lint | FAIL |", True),
+])
+def test_unrelated_comment_table_cannot_establish_acceptance(tickets, comment, freed):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    write_json(roots["fixtures"] / "42.json", {
+        "number": 42, "state": "CLOSED", "body": "Task description",
+        "comments": [{"body": comment}],
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    report = ticket_ledger(roots)
+    assert worktree.exists() == (not freed)
+    if not freed:
+        assert report["reason"] == "acceptance_incomplete_or_premature_close"
+
+
+@pytest.mark.parametrize("verdict,freed", [
+    ("`FAIL`", False),
+    ("**FAIL**", False),
+    ("_FAIL_", False),
+    ("`N/A`", False),
+    ("`N/A` (no deployment applies)", True),
+    ("`PASS`", True),
+])
+def test_formatted_comment_table_verdict_overrides_checked_item(tickets, verdict, freed):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    write_json(roots["fixtures"] / "42.json", {
+        "number": 42, "state": "CLOSED",
+        "body": "## Acceptance\n- [x] A",
+        "comments": [{"body": f"| ID | Result |\n| --- | --- |\n| A | {verdict} |"}],
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.exists() == (not freed)
+
+
+@pytest.mark.parametrize("separator", [" — ", " – ", " - ", "：", " | ", " "])
+def test_checked_failure_with_explanation_is_retained_until_overridden(tickets, separator):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    issue = {
+        "number": 42, "state": "CLOSED",
+        "body": f"## 验收\n- [x] 部署检查{separator}FAIL（服务未启动）",
+        "comments": [],
+    }
+    write_json(roots["fixtures"] / "42.json", issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"] = [{"body": "验收 部署检查：PASS"}]
+    write_json(roots["fixtures"] / "42.json", issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize("condition", ["dirty", "clean", "unverified-archive", "owner-not-enrolled"])
+def test_archived_child_follows_owning_worktree_decision(tickets, tmp_path, condition):
+    repo, roots, args = tickets
+    name = "unrelated-checkout" if condition == "owner-not-enrolled" else "issue42-source"
+    worktree = add_worktree(repo, roots["worktree"] / name, name)
+    child = worktree / "source.txt"
+    original = child.read_bytes()
+    if condition == "dirty":
+        (worktree / "untracked.txt").write_text("preserve local work")
+    payload = tmp_path / "archived-source"
+    payload.write_bytes(b"different contents" if condition == "unverified-archive" else original)
+    archive = tmp_path / "source.txt.zst"
+    compressed_fixture(payload, archive)
+    write_json(roots["evidence"] / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(child)],
+        "requires_archive": {str(child): str(archive)},
+    })
+
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    paths = ticket_ledger(roots)["paths"]
+    if condition == "clean":
+        assert not worktree.exists() and str(worktree) not in git(repo, "worktree", "list", "--porcelain")
+        assert git(repo, "branch", "--list", name)
+        assert paths[str(worktree)]["status"] == paths[str(child)]["status"] == "freed"
+        assert ticket_ledger(roots)["reclaimed_logical_bytes"] == paths[str(worktree)]["logical_bytes"]
+    else:
+        assert worktree.is_dir() and child.read_bytes() == original
+        assert paths[str(child)]["status"] == "retained"
+        if condition == "dirty":
+            assert (worktree / "untracked.txt").read_text() == "preserve local work"
+            assert paths[str(worktree)]["reason"] == paths[str(child)]["reason"] == "dirty_or_untracked_worktree"
+        elif condition == "unverified-archive":
+            assert "retained_children" in paths[str(worktree)]["reason"]
+            assert paths[str(child)]["reason"] == paths[str(worktree)]["reason"]
