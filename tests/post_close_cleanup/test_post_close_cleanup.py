@@ -653,7 +653,7 @@ def test_ticket_requires_complete_nonnegated_acceptance(tickets, criteria, comme
     assert source.is_dir()
     assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
 
-    issue(["验收 A：PASS", "验收 B：N/A"])
+    issue(["验收 A：PASS", "验收 B：N/A（纯文档改动无需部署）"])
     cli(*args, "--issue", 42, "--apply", "--no-writeback")
     assert not source.exists()
 
@@ -739,7 +739,10 @@ def test_ticket_requires_provenance_for_ordinary_artifacts(tickets):
     assert backup.read_text() == "replicated result"
 
 
-@pytest.mark.parametrize("condition", ["missing", "bad-checksum", "corrupt-archive", "verified"])
+@pytest.mark.parametrize("condition", [
+    "missing", "bad-checksum", "corrupt-archive", "verified", "compressed-non-tar",
+    "later-file", "changed-file", "symlink",
+])
 def test_ticket_verifies_archive_before_releasing_staged_output(tickets, tmp_path, condition):
     import tarfile
 
@@ -751,16 +754,25 @@ def test_ticket_verifies_archive_before_releasing_staged_output(tickets, tmp_pat
     payload.write_text("unique archived result")
     archive = parent / "observations.tar.zst"
     checksum = Path(f"{archive}.sha256")
-    if condition in {"bad-checksum", "verified"}:
+    if condition in {"bad-checksum", "verified", "compressed-non-tar", "later-file", "changed-file", "symlink"}:
         zstd = shutil.which("zstd")
         if zstd is None:
             pytest.skip("zstd is required to produce the compressed archive fixture")
         raw = tmp_path / "observations.tar"
-        with tarfile.open(raw, "w") as output:
-            output.add(payload, arcname=payload.name)
+        if condition == "compressed-non-tar":
+            raw.write_bytes(b"this is a compressed payload, not a tar archive")
+        else:
+            with tarfile.open(raw, "w") as output:
+                output.add(payload, arcname=f"./{stage.name}/{payload.name}")
         subprocess.run([zstd, "-q", "-o", archive, raw], check=True)
     elif condition == "corrupt-archive":
         archive.write_bytes(b"this is neither a tar archive nor a compressed frame")
+    if condition == "later-file":
+        (stage / "final.json").write_text("new result after archiving")
+    elif condition == "changed-file":
+        payload.write_text("edited archived result")
+    elif condition == "symlink":
+        (stage / "linked.json").symlink_to(payload)
     if archive.exists():
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         checksum.write_text(("0" * 64 if condition == "bad-checksum" else digest) + "\n")
@@ -775,7 +787,12 @@ def test_ticket_verifies_archive_before_releasing_staged_output(tickets, tmp_pat
         assert hashlib.sha256(archive.read_bytes()).hexdigest() == checksum.read_text().strip()
     else:
         assert status["reason"] == "archive_recovery_unverified"
-        assert payload.read_text() == "unique archived result"
+        assert payload.read_text() == ("edited archived result" if condition == "changed-file"
+                                       else "unique archived result")
+        if condition == "later-file":
+            assert (stage / "final.json").read_text() == "new result after archiving"
+        if condition == "symlink":
+            assert (stage / "linked.json").is_symlink()
 
 
 @pytest.mark.parametrize("quoted", [False, True])
@@ -1016,3 +1033,236 @@ def test_ticket_whole_acceptance_summary_must_follow_declared_criteria(tickets):
     write_json(roots["fixtures"] / "42.json", issue)
     cli(*args, "--issue", 42, "--apply", "--no-writeback")
     assert not worktree.exists()
+
+
+@pytest.mark.parametrize("criteria,verdicts,freed", [
+    ("| ID | Criterion |\n| --- | --- |\n| A | First |\n| B | Second |", ["验收 A：PASS"], False),
+    ("| ID | Criterion |\n| --- | --- |\n| A | First |\n| B | Second |",
+     ["验收 First：PASS", "验收 B：USER_ACCEPTED"], True),
+    ("A and B both require verification.", ["验收 A：PASS"], False),
+    ("A and B both require verification.", ["All acceptance criteria passed."], True),
+    ("A and B both require verification.\n\nAll acceptance criteria passed.", [], True),
+    ("| ID | Criterion | Result | Reason |\n| --- | --- | --- | --- |\n"
+     "| A | First | PASS | |\n| B | Second | N/A | No deployment applies |", [], True),
+    ("| ID | Criterion | Result | Reason |\n| --- | --- | --- | --- |\n"
+     "| A | First | PASS | |\n| B | Second | N/A | |", [], False),
+    ("1. A\n2. B", ["验收 A：PASS", "验收 B：N/A"], False),
+    ("1. A\n2. B", ["验收 A：PASS", "验收 B：N/A（纯文档改动无需部署）"], True),
+    ("1. A\n2. B", ["验收 A：PASS", "验收 B：N/A: no persistent state"], True),
+    ("1. A\n2. B", ["验收 A：PASS", "验收 B：USER_ACCEPTED"], True),
+    ("1. A\n2. B", ["验收 A：FAIL", "验收 1：PASS", "验收 2：PASS"], True),
+    ("1. A\n2. B", ["验收 1：PASS", "验收 B：PASS", "验收 A：FAIL"], False),
+])
+def test_ticket_acceptance_tables_justified_dispositions_and_aliases(tickets, criteria, verdicts, freed):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    write_json(roots["fixtures"] / "42.json", {
+        "number": 42, "state": "CLOSED", "body": f"## Acceptance\n{criteria}",
+        "comments": [{"body": verdict} for verdict in verdicts],
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.exists() == (not freed)
+    report = ticket_ledger(roots)
+    if freed:
+        assert report["paths"][str(worktree)]["status"] == "freed"
+    else:
+        assert report["reason"] == "acceptance_incomplete_or_premature_close"
+
+
+def test_ticket_preserves_nested_foreign_worktree_with_shorthand_name(tickets):
+    repo, roots, args = tickets
+    parent = roots["worktree"] / "issue42-shared"
+    parent.mkdir()
+    other = add_worktree(repo, parent / "task43-source", "feature-branch")
+    (parent / "build").mkdir()
+    (parent / "build/source.txt").write_text("tracked source")
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert other.is_dir() and not (parent / "build").exists()
+    assert ticket_ledger(roots)["paths"][str(other)]["reason"] == "different_issue"
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("pending_followup", "pending_followup"),
+    ("requires_archive", "archive_recovery_unverified"),
+])
+def test_ticket_protects_children_of_configured_task_root(tickets, field, reason):
+    _, roots, args = tickets
+    task_root = roots["worktree"]
+    build = task_root / "build"
+    build.mkdir()
+    (build / "source.txt").write_text("tracked source")
+    root_record = {"issue_number": 42, field: True}
+    if field == "requires_archive":
+        root_record["archive_path"] = str(task_root / "missing.tar")
+    write_json(task_root / "STATE.json", root_record)
+    write_json(roots["evidence"] / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(build)],
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert build.is_dir()
+    assert ticket_ledger(roots)["paths"][str(build)]["reason"] == reason
+
+
+@pytest.mark.parametrize("command,target_name", [
+    ("cd {path}; exec ./run.sh", "build"),
+    ("(cd {path}&&./run.sh)||true", "stage-home"),
+    ("cd {path}& wait | true", "dist"),
+    ("(cd {path}; ./run.sh)", "build; cache"),
+])
+def test_ticket_resolves_launchagent_shell_separators(tickets, command, target_name):
+    import shlex
+
+    _, roots, args = tickets
+    parent = roots["evidence"] / "issue42-task"
+    target = parent / target_name
+    target.mkdir(parents=True)
+    (target / "source.txt").write_text("tracked source")
+    write_json(parent / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(target)], "disposable_paths": [str(target)],
+    })
+    (roots["launchd"] / "service.plist").write_bytes(plistlib.dumps({
+        "ProgramArguments": ["/bin/sh", "-c", command.format(path=shlex.quote(str(target)))],
+    }))
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert target.is_dir()
+    assert ticket_ledger(roots)["paths"][str(target)]["reason"] == "active_or_service_referenced"
+
+
+def test_codex_handoff_reads_nested_worktree_root_metadata(tmp_path):
+    home = tmp_path / "codex"
+    home.mkdir()
+    threads(home, [thread(1, parent=uid(2)), thread(2), thread(3), thread(4), thread(5), thread(6)])
+    task_root = tmp_path / "tasks"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(repo, "-c", "user.email=example@example.invalid", "-c", "user.name=Fixture",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
+    task_root.mkdir()
+    worktree = add_worktree(repo, task_root / "current", "active-fixture")
+    (worktree / "HANDOVER.md").write_text(f"Resume {uid(1)}")
+    handoffs = worktree / "handoffs"
+    handoffs.mkdir()
+    (handoffs / "batch.md").write_text(f"Keep {uid(3)}")
+    (worktree / "BRIEF-review.md").write_text(f"Review {uid(5)}")
+    source = worktree / "api"
+    source.mkdir()
+    (source / "README.md").write_text(f"Ordinary source example {uid(6)}")
+    skills = worktree / ".claude/skills"
+    skills.mkdir(parents=True)
+    (skills / "post-close-cleanup").symlink_to(source, target_is_directory=True)
+
+    result = session_cli(home, "--handoff-root", task_root)
+    assert set(result["candidates"]) == {uid(4), uid(6)}
+    for number in (1, 3, 5):
+        assert "handoff_referenced" in result["retained"][uid(number)]["reasons"]
+    assert f"ancestor_of_retained:{uid(1)}" in result["retained"][uid(2)]["reasons"]
+
+
+def test_codex_handoff_ignores_symlinks_to_logs_only(tmp_path):
+    home = tmp_path / "codex"
+    home.mkdir()
+    threads(home, [thread(1)])
+    task = tmp_path / "task"
+    task.mkdir()
+    log = task / "run-01.log"
+    log.write_text(f"Historical log mentions {uid(1)}")
+    (task / "latest.log").symlink_to(log)
+    assert set(session_cli(home, "--handoff-root", task)["candidates"]) == {uid(1)}
+
+    (task / "target.md").write_text("synthetic task metadata")
+    (task / "linked.md").symlink_to(task / "target.md")
+    report = session_cli(home, "--handoff-root", task)
+    assert not report["candidates"]
+    assert "unverifiable_handoff_reference" in report["retained"][uid(1)]["reasons"]
+
+
+@pytest.fixture
+def pending_residue_fixture(tmp_path):
+    if os.getuid() == 0:
+        pytest.skip("read-only directory fixture requires a non-root user")
+    home = tmp_path / "home-a"
+    stage = home / "sessions/2020/01/01"
+    stage.mkdir(parents=True)
+    residue = stage / f"rollout-t-{uid(1)}.jsonl.zst"
+    residue.write_bytes(b"expected old residue")
+    old = NOW - 25 * DAY
+    os.utime(residue, (old, old))
+    threads(home, [thread(1, rollout=Path(str(residue).removesuffix(".zst")))])
+    calls = tmp_path / "native-calls"
+    native = executable(tmp_path / "bin/codex", f"""
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+assert sys.argv[1:4] == ["--no-daemon", "delete", "--force"]
+home = Path(os.environ["CODEX_HOME"])
+assert home.is_relative_to(Path({str(tmp_path)!r}))
+with Path({str(calls)!r}).open("a") as log:
+    log.write(sys.argv[4] + "\\n")
+with sqlite3.connect(home / "state_5.sqlite") as db:
+    db.execute("DELETE FROM threads WHERE id = ?", (sys.argv[4],))
+""")
+    args = ["--codex-bin", native, "--ledger-dir", tmp_path / "ledger"]
+    stage.chmod(0o500)
+    try:
+        initial = session_cli(home, *args, "--apply", code=1)
+    finally:
+        stage.chmod(0o700)
+    assert initial["results"][uid(1)]["status"] == "deleted"
+    assert [entry["path"] for entry in initial["results"][uid(1)]["retained_residue"]] == [str(residue)]
+    return home, residue, args, calls
+
+
+def test_codex_snapshot_does_not_act_on_other_pending_residue(pending_residue_fixture, tmp_path):
+    home, residue, args, calls = pending_residue_fixture
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute("INSERT INTO threads (id, created_at) VALUES (?, ?)", (uid(2), NOW - 25 * DAY))
+    snapshot = tmp_path / "preview.json"
+    preview = session_cli(home, *args, "--preview-out", snapshot)
+    assert set(preview["candidates"]) == {uid(2)}
+
+    scoped = session_cli(home, *args, "--apply", "--from-preview", snapshot)
+    assert residue.exists()
+    assert set(scoped["results"]) == {uid(2)}
+    later = session_cli(home, *args, "--apply")
+    assert later["results"][uid(1)]["removed_residue"] == [str(residue)]
+    assert not residue.exists()
+    assert calls.read_text().splitlines() == [uid(1), uid(2)]
+
+
+@pytest.mark.parametrize("change", ["replace", "modify"])
+def test_codex_residue_retry_preserves_changed_file_identity(pending_residue_fixture, change):
+    home, residue, args, calls = pending_residue_fixture
+    content = b"new file to preserve"
+    if change == "replace":
+        replacement = residue.with_name("replacement")
+        replacement.write_bytes(content)
+        replacement.replace(residue)
+    else:
+        residue.write_bytes(content)
+    os.utime(residue, (NOW - DAY, NOW - DAY))
+
+    report = session_cli(home, *args, "--apply", code=1)
+    retained_file, = report["results"][uid(1)]["retained_residue"]
+    assert retained_file["path"] == str(residue)
+    assert retained_file["reason"] == "replaced_or_modified_after_delete"
+    assert residue.read_bytes() == content
+    again = session_cli(home, *args, "--apply", code=1)
+    assert again["results"][uid(1)]["retained_residue"] == [retained_file]
+    assert residue.read_bytes() == content and calls.read_text().splitlines() == [uid(1)]
+
+
+def test_codex_pending_residue_survives_another_home_using_same_ledger(pending_residue_fixture, tmp_path):
+    home, residue, args, calls = pending_residue_fixture
+    other = tmp_path / "home-b"
+    other.mkdir()
+    threads(other, [])
+    assert session_cli(other, *args, "--apply")["results"] == {}
+    assert residue.exists()
+
+    replay = session_cli(home, *args, "--apply")
+    assert not residue.exists()
+    assert replay["results"][uid(1)]["removed_residue"] == [str(residue)]
+    assert calls.read_text().splitlines() == [uid(1)]

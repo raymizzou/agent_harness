@@ -22,7 +22,7 @@ python3 "$cleanup" ticket --repo acme/widget --repo-root "$project" \
 ```
 
 - `--issue`、两个候选根目录选项、`--protected-path`、`--protected-glob` 和 `--launchd-dir` 可重复。省略仓库参数时从当前 Git 检出和 GitHub origin 推断。macOS 默认读取用户的 `~/Library/LaunchAgents`。
-- 必须读回 GitHub 的 `CLOSED`，并找到可核实的验收记录。可采信带负责人或证据引用的 `STATE.json` 结论、验收区所有已勾选的条目、明确的逐项验收结论。保留验收不全的路径。
+- 必须读回 GitHub 的 `CLOSED`，并找到可核实的验收记录。可采信带负责人或证据引用的 `STATE.json` 结论、验收区所有已勾选的条目、逐项明确的 `PASS`、`USER_ACCEPTED` 或带适用性理由的 `N/A`。保留验收不全的路径。
 - 路径可由工单命名、Git worktree 清单和任务记录匹配。应为状态文件提供明确的 `issue_number` 和绝对 `registered_paths`。保留仍在用、含未提交或未发布内容、有数据库或唯一证据的目录。共享父目录保留时，仍可清理经独立核实的闲置子副本。普通构建产物须有可核实的归档、Git 原件、保留副本，或登记在 `STATE.json` 的绝对 `disposable_paths` 中。Git 只移除目标 worktree，保留分支和其他注册项。
 - 固定路径 HTML、任务记录、数据库及归档受保护。若原路径带 `requires_archive`，用任务记录或 `--archive-manifest` 提供绝对原路径到归档文件的映射。恢复检查读取同名 `.sha256`，验证非空归档、校验和及归档可读性。有条件时使用 `tar` 和 `zstd`。
 - macOS/APFS 可对保留目录中相同且空闲的文件原地克隆去重。最小文件大小由 `--dedupe-min-bytes` 指定，默认 65536，设为 0 可关闭。账本分别报告删除与克隆涉及的逻辑字节，以及文件系统实测增量。

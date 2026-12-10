@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import plistlib
 import re
 import shlex
@@ -20,6 +20,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -156,12 +157,12 @@ def ticket_numbers(name, *, shorthand=False):
     return numbers
 
 
-def walk(root):
+def walk(root, *, include_git=False):
     stack = [root]
     while stack:
         path = stack.pop()
         yield path
-        if not path.is_symlink() and path.is_dir() and path.name != ".git":
+        if not path.is_symlink() and path.is_dir() and (include_git or path.name != ".git"):
             stack.extend(reversed(sorted(path.iterdir())))
 
 
@@ -208,7 +209,10 @@ def references(text):
 
 def launchd_paths(value):
     try:
-        tokens = shlex.split(value)
+        lexer = shlex.shlex(value, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
     except ValueError:
         tokens = value.split()
     for token in [value, *tokens]:
@@ -325,7 +329,7 @@ def issue_writeback(args, report, old):
 
 ACCEPTANCE_PREFIX = r"(?:acceptance(?: criteria)?|criterion|验收|驗收)"
 VERDICT = re.compile(
-    r"^(?P<label>.*?)(?<!\w)(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=\s|$|[.|,，。])",
+    r"^(?P<label>.*?)(?<!\w)(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
     re.IGNORECASE,
 )
 WHOLE_ACCEPTANCE = re.compile(
@@ -342,6 +346,76 @@ def criterion_label(value):
     return " ".join(value.strip(" \t*_:：=`|.。").casefold().split())
 
 
+POSITIVE_VERDICTS = {"PASS", "USER_ACCEPTED", "N/A"}
+
+
+def disposition(verdict, item):
+    outcome = verdict["outcome"].upper()
+    if outcome == "N/A" and not re.search(r"\w", item[verdict.end():]):
+        return "UNJUSTIFIED_N/A"
+    return outcome
+
+
+def positive_summary(line):
+    line = line.strip().strip(" >*_`").rstrip(".。!！")
+    prefix = re.match(rf"^{ACCEPTANCE_PREFIX}\s*[:：]\s*", line, flags=re.IGNORECASE)
+    text = line[prefix.end():] if prefix else line
+    return bool(WHOLE_ACCEPTANCE.fullmatch(text) or prefix and text.upper() in {"PASS", "USER_ACCEPTED"})
+
+
+def table_cells(line):
+    if "|" not in line:
+        return []
+    return [part.strip() for part in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+
+
+def acceptance_items(section):
+    """Yield each declared criterion and its optional inline outcome."""
+    lines = list(re.finditer(r"(?m)^.*$", section))
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        bullet = re.match(r" *(?:[-*+] |([0-9]+)[.)] )(.+)$", line[0])
+        if bullet:
+            value = bullet[2].strip()
+            checkbox = re.match(r"\[([ xX])\]\s*", value)
+            aliases = {criterion_label(value[checkbox.end():] if checkbox else value)}
+            if bullet[1]:
+                aliases.add(bullet[1])
+            outcome = ("UNCHECKED" if checkbox[1] == " " else "PASS") if checkbox else None
+            yield line.start(), line.end(), aliases - {""}, outcome
+        elif index + 1 < len(lines):
+            headers = [criterion_label(cell) for cell in table_cells(line[0])]
+            separator = table_cells(lines[index + 1][0])
+            if headers and len(headers) == len(separator) and all(
+                re.fullmatch(r":?-{3,}:?", cell) for cell in separator
+            ):
+                identifiers = {i for i, header in enumerate(headers) if header in {
+                    "id", "#", "number", "criterion", "criteria", "acceptance criterion",
+                    "验收项", "驗收項", "验收标准", "驗收標準", "编号", "編號", "序号", "序號",
+                }} or {0}
+                result_columns = [i for i, header in enumerate(headers) if header in {
+                    "result", "status", "outcome", "结果", "結果", "状态", "狀態", "结论", "結論",
+                }]
+                reason_columns = [i for i, header in enumerate(headers) if header in {
+                    "reason", "justification", "notes", "理由", "原因", "备注", "備註", "说明", "說明",
+                }]
+                index += 2
+                while index < len(lines) and (cells := table_cells(lines[index][0])):
+                    row = lines[index]
+                    aliases = {criterion_label(cells[i]) for i in identifiers if i < len(cells)}
+                    outcome = None
+                    for column in result_columns:
+                        if column < len(cells) and (match := VERDICT.match(cells[column])) and not match["label"]:
+                            notes = [cells[i] for i in reason_columns if i < len(cells)]
+                            outcome = disposition(match, " ".join([cells[column], *notes]))
+                            break
+                    yield row.start(), row.end(), aliases - {""}, outcome
+                    index += 1
+                continue
+        index += 1
+
+
 def accepted(data, states):
     if any(state.get("acceptance_status") in {"complete", "accepted", "user_accepted", "abandoned"}
            and any(state.get(key) for key in ("acceptance_reference", "acceptance_ref", "acceptance_owner", "owner"))
@@ -349,38 +423,48 @@ def accepted(data, states):
         return True
     body = data.get("body") or ""
     headings = list(re.finditer(r"(?m)^ *(#{1,6}) +(.+)$", body))
-    sections = []
-    for index, heading in enumerate(headings):
-        if re.search(ACCEPTANCE_PREFIX, heading[2], re.IGNORECASE):
-            end = next((other.start() for other in headings[index + 1:]
-                        if len(other[1]) <= len(heading[1])), len(body))
-            sections.append((heading.end(), body[heading.end():end]))
-    declared = []
-    checked = False
+    declared = {}
     last_criterion = 0
-    for start, section in sections:
-        for item in re.finditer(r"(?m)^ *(?:[-*+] |([0-9]+)[.)] )(.+)$", section):
-            last_criterion = max(last_criterion, start + item.end())
-            value = item[2].strip()
-            if value.startswith("[ ]"):
+    unstructured = False
+    for index, heading in enumerate(headings):
+        if not re.search(ACCEPTANCE_PREFIX, heading[2], re.IGNORECASE):
+            continue
+        end = next((other.start() for other in headings[index + 1:]
+                    if len(other[1]) <= len(heading[1])), len(body))
+        start = heading.end()
+        section = body[start:end]
+        entries = list(acceptance_items(section))
+        if not entries and section.strip():
+            unstructured = True
+            for line in re.finditer(r"(?m)^.+$", section):
+                if line[0].strip() and not positive_summary(line[0]):
+                    last_criterion = max(last_criterion, start + line.end())
+        for item_start, item_end, aliases, outcome in entries:
+            if outcome == "UNCHECKED":
                 return False
-            if value.lower().startswith("[x]"):
-                checked = True
-                continue
-            aliases = {criterion_label(value)}
-            if item[1]:
-                aliases.add(item[1])
-            declared.append(aliases)
+            declared[start + item_start] = (aliases, outcome)
+            last_criterion = max(last_criterion, start + item_end)
+
+    slots = {}
+    for index, (aliases, _) in declared.items():
+        for alias in aliases:
+            slots.setdefault(alias, set()).add(index)
 
     verdicts = {}
+    extra_verdicts = {}
     summary = None
     offset = 0
     for raw_line in issue_text(data).splitlines(keepends=True):
-        after_criteria = offset >= last_criterion
+        start = offset
         offset += len(raw_line)
+        if start in declared:
+            _, inline = declared[start]
+            if inline:
+                verdicts[start] = inline
+            continue
+        after_criteria = start >= last_criterion
         line = raw_line.strip().strip(" >*_`")
-        summary_text = re.sub(rf"^{ACCEPTANCE_PREFIX}\s*[:：]\s*", "", line, flags=re.IGNORECASE)
-        if WHOLE_ACCEPTANCE.fullmatch(summary_text.rstrip(".。!！")):
+        if positive_summary(line):
             if after_criteria:
                 summary = "PASS"
             continue
@@ -393,24 +477,31 @@ def accepted(data, states):
         if not verdict:
             continue
         label = criterion_label(verdict["label"])
-        outcome = verdict["outcome"].upper()
+        outcome = disposition(verdict, line)
         prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
         if prefix:
             label = criterion_label(label[prefix.end():])
-        if label and (prefix or any(label in aliases for aliases in declared)):
-            verdicts[label] = outcome
+        matches = slots.get(label, set())
+        if len(matches) == 1:
+            verdicts[next(iter(matches))] = outcome
+        elif prefix and label:
+            extra_verdicts[label] = outcome
         elif prefix:
             if after_criteria or outcome == "FAIL":
                 summary = outcome
         elif outcome == "FAIL":
             return False
-    if summary == "FAIL" or "FAIL" in verdicts.values():
+
+    invalid = {"FAIL", "UNJUSTIFIED_N/A"}
+    if summary in invalid or invalid.intersection([*verdicts.values(), *extra_verdicts.values()]):
         return False
     if summary in {"PASS", "USER_ACCEPTED"}:
         return True
+    if unstructured:
+        return False
     if declared:
-        return all(aliases & verdicts.keys() for aliases in declared)
-    return checked or bool(verdicts)
+        return all(verdicts.get(index) in POSITIVE_VERDICTS for index in declared)
+    return bool(POSITIVE_VERDICTS.intersection(extra_verdicts.values()))
 
 
 CACHE_NAMES = {".venv", ".pytest_cache", "__pycache__", ".ruff_cache", ".mypy_cache", "node_modules"}
@@ -462,27 +553,81 @@ def archive_rules(related, manifest):
     return {normalized(path): value for path, value in rules.items()}
 
 
+def archived_files(tar):
+    files = {}
+    for member in tar:
+        path = PurePosixPath(member.name)
+        if path.is_absolute() or ".." in path.parts:
+            raise tarfile.TarError("archive contains an unsafe member path")
+        if path in files or not member.isfile():
+            files[path] = None
+            continue
+        digest = hashlib.sha256()
+        with tar.extractfile(member) as source:
+            while block := source.read(1024 * 1024):
+                digest.update(block)
+        files[path] = (member.size, digest.hexdigest())
+    return files
+
+
+def archive_file_index(archive, zstd):
+    if zstd is None:
+        with tarfile.open(archive, "r:*") as tar:
+            return archived_files(tar)
+    with subprocess.Popen([zstd, "-dc", "--", archive], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as decoder:
+        with decoder.stdout as stream:
+            with tarfile.open(fileobj=stream, mode="r|") as tar:
+                files = archived_files(tar)
+            while stream.read(1024 * 1024):
+                pass
+        if decoder.wait():
+            raise tarfile.TarError("could not decompress the archive")
+        return files
+
+
 def archive_verified(candidate, rule):
     if isinstance(rule, dict):
         rule = rule.get("archive") or rule.get("archive_path")
     if not isinstance(rule, str) or not Path(rule).expanduser().is_absolute():
         return False
     archive = normalized(rule)
-    if intersects(candidate, archive) or symlinked(archive) or not archive.is_file():
+    if (intersects(candidate, archive) or symlinked(archive) or not archive.is_file()
+            or symlinked(candidate)):
         return False
     try:
         checksum = Path(f"{archive}.sha256").read_text().split()
         if (not checksum or archive.stat().st_size == 0 or not re.fullmatch(r"[0-9a-fA-F]{64}", checksum[0])
                 or sha256(archive) != checksum[0].lower()):
             return False
+        zstd = None
         if archive.suffix == ".zst":
             zstd = shutil.which("zstd")
             if not zstd or run(zstd, "-t", "--", archive).returncode:
                 return False
-            if not archive.name.endswith(".tar.zst"):
-                return True
-        return run("tar", "-tf", archive).returncode == 0
-    except OSError:
+        if subprocess.run(["tar", "-tf", archive], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode:
+            return False
+        files = archive_file_index(archive, zstd)
+        root = candidate if candidate.is_dir() else candidate.parent
+        observed = {}
+        for path in walk(candidate, include_git=True):
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                return False
+            digest = sha256(path)
+            current = path.lstat()
+            if file_identity(info) != file_identity(current) or info.st_ctime_ns != current.st_ctime_ns:
+                return False
+            observed[PurePosixPath(path.relative_to(root).as_posix())] = (info.st_size, digest)
+        prefixes = [PurePosixPath(".")]
+        if candidate.is_dir():
+            prefixes.append(PurePosixPath(candidate.name))
+        return any(all(files.get(prefix / path) == identity for path, identity in observed.items())
+                   for prefix in prefixes)
+    except (OSError, ValueError, EOFError, tarfile.TarError):
         return False
 
 
@@ -564,7 +709,15 @@ class TicketPathRules:
         self.cleanup = cleanup
         self.issue = issue
         self.protected_refs = protected_refs
-        self.archives = archive_rules(related, cleanup.args.archive_manifest)
+        root_records = {root: cleanup.records[root / "STATE.json"] for root in cleanup.roots
+                        if root / "STATE.json" in cleanup.records}
+        self.archives = archive_rules(
+            [(state, content) for _, state, content in root_records.values()] + related,
+            cleanup.args.archive_manifest,
+        )
+        for root, (_, state, _) in root_records.items():
+            if state.get("requires_archive") is True and not list(recorded_paths(state)):
+                self.archives.setdefault(root, state.get("archive") or state.get("archive_path"))
         self.verified = {path for path, rule in self.archives.items() if archive_verified(path, rule)}
         self.disposable = {
             normalized(value) for state, _ in related for entry in objects(state)
@@ -576,7 +729,7 @@ class TicketPathRules:
                           if state.get("followup") or state.get("pending_followup")}
         for candidate in candidates:
             for directory in ancestors(candidate):
-                if not any(root != directory and contains(root, directory) for root in cleanup.roots):
+                if not any(contains(root, directory) for root in cleanup.roots):
                     continue
                 state_file = directory / "STATE.json"
                 if state_file not in cleanup.records and state_file.is_file():
@@ -669,7 +822,11 @@ class TicketCleanup:
         if any(intersects(path, self.ledger) for path in self.worktrees):
             raise CleanupError("ledger directory intersects a registered worktree")
         self.records = dict()
-        for path in record_files([Path(p).expanduser().resolve() for p in args.evidence_root]):
+        evidence_roots = [Path(path).expanduser().resolve() for path in args.evidence_root]
+        root_records = {root / name for root in self.roots for name in ("STATE.json", "HANDOVER.md")}
+        record_paths = set(record_files(evidence_roots))
+        record_paths.update(path for path in root_records if not path.is_symlink() and path.is_file())
+        for path in sorted(record_paths):
             content = path.read_text(encoding="utf-8")
             state = json.loads(content) if path.name == "STATE.json" else {}
             root = next(root for root in self.roots if contains(root, path))
@@ -677,6 +834,8 @@ class TicketCleanup:
             numbers = ticket_numbers(str(relative))
             if len(relative.parts) > 1:
                 numbers.update(ticket_numbers(relative.parts[0], shorthand=True))
+            elif path in root_records:
+                numbers.update(ticket_numbers(path.parent.name, shorthand=True))
             for key in ("issue", "issue_number", "ticket_id", "task_id", "issue_url"):
                 value = state.get(key)
                 if isinstance(value, int):
@@ -689,6 +848,12 @@ class TicketCleanup:
                     if url:
                         numbers.add(int(url[1]))
             self.records[path] = (numbers, state, content)
+        for root in self.roots:
+            handover = root / "HANDOVER.md"
+            if handover in self.records and root / "STATE.json" in self.records:
+                numbers, state, content = self.records[handover]
+                if not numbers:
+                    self.records[handover] = (self.records[root / "STATE.json"][0], state, content)
         self.active = set(active_references(args))
         self.protected = {normalized(path) for path in args.protected_path}
         if args.archive_manifest:
@@ -696,7 +861,10 @@ class TicketCleanup:
         self.protected.update(path.resolve() for path in list(self.protected))
 
     def path_numbers(self, path):
-        return ticket_numbers(path.name, shorthand=path.parent in self.roots)
+        confirmed_worktree = path in self.worktrees or (
+            not path.is_symlink() and path.is_dir() and (path / ".git").exists()
+        )
+        return ticket_numbers(path.name, shorthand=path.parent in self.roots or confirmed_worktree)
 
     def worktree_numbers(self, path):
         branch = self.worktrees[path].get("branch", "")
@@ -929,7 +1097,7 @@ class TicketCleanup:
         copy_root, cache = copy_context
         if rules.contains_boundary(path):
             raise CleanupError("candidate contains a protected subtree")
-        if any(intersects(path, root) and not archive_verified(root, rule)
+        if any(intersects(path, root) and root.exists() and not archive_verified(root, rule)
                for root, rule in rules.archives.items()):
             raise CleanupError("archive_recovery_unverified")
         for item in walk(path):
@@ -1263,6 +1431,7 @@ def closed_handoff(state):
 def handoff_references(roots):
     found = set()
     ignored = {".git", ".claude", ".agents", ".venv", "node_modules", "__pycache__"}
+    worktree_metadata = {"STATE.json", "HANDOVER.md", "handoffs"}
     for supplied in roots:
         supplied_path = Path(supplied).expanduser()
         if supplied_path.is_symlink():
@@ -1274,19 +1443,26 @@ def handoff_references(roots):
         while stack:
             path = stack.pop()
             if path.is_symlink():
-                raise OSError(f"unverifiable symlink in handoff root: {path}")
+                if path.is_dir() or path.suffix.lower() in {".md", ".json"} or path.name in worktree_metadata:
+                    raise OSError(f"unverifiable symlink in handoff root: {path}")
+                continue
             if path.is_dir():
                 state_file = path / "STATE.json"
-                if state_file.is_file() and not state_file.is_symlink():
+                if state_file.is_symlink():
+                    raise OSError(f"unverifiable symlink in handoff root: {state_file}")
+                if state_file.is_file():
                     state = read_json(state_file)
                     if not isinstance(state, dict):
                         raise CleanupError("handoff state is not an object")
                     if closed_handoff(state):
                         continue
+                worktree = (path / ".git").exists()
                 for child in path.iterdir():
                     if child.name in ignored:
                         continue
-                    if not child.is_symlink() and child.is_dir() and (child / ".git").exists():
+                    if worktree and child.name not in worktree_metadata and not fnmatch.fnmatchcase(
+                        child.name, "BRIEF*.md",
+                    ):
                         continue
                     stack.append(child)
             elif path.suffix.lower() in {".md", ".json"}:
@@ -1552,21 +1728,34 @@ def remove_residue(home, uuid, original_path, *, pending_paths=None):
     removed = []
     skipped = []
     for path in residue_paths(home, uuid, original_path):
-        if pending_paths is not None and path not in pending_paths:
+        previous = pending_paths.get(path) if pending_paths is not None else None
+        if pending_paths is not None and previous is None:
             continue
+        record = {"path": str(path)} if previous is None else dict(previous)
         try:
             info = path.lstat()
+            identity = file_identity(info)
+            if previous is None:
+                record["identity"] = identity
+            elif "identity" not in previous:
+                skipped.append({**record, "reason": "unverified_residue_identity"})
+                continue
+            elif previous["identity"] != identity:
+                skipped.append({**record, "reason": "replaced_or_modified_after_delete"})
+                continue
             own_lock = home / "thread-writer-locks" / f"{uuid}.lock"
             if ((path != own_lock and own_lock.exists())
                     or not verify_absent(home, uuid)
                     or in_use(path, recursive=False)
                     or not unchanged_file(path, info)):
-                skipped.append({"path": str(path), "reason": "active_or_changed_residue"})
+                skipped.append({**record, "reason": "active_or_changed_residue"})
                 continue
             path.unlink()
             removed.append(str(path))
+        except FileNotFoundError:
+            continue
         except (OSError, sqlite3.Error) as error:
-            skipped.append({"path": str(path), "reason": str(error)})
+            skipped.append({**record, "reason": str(error)})
     return removed, skipped
 
 
@@ -1601,13 +1790,22 @@ def delete_session(args, home, uuid, preview):
             "removed_residue": removed, "retained_residue": skipped}
 
 
+def is_pending_residue(uuid, result):
+    if (not re.fullmatch(UUID, uuid) or not isinstance(result, dict)
+            or result.get("status") not in {"deleted", "residue_pending"}):
+        return False
+    entries = result.get("retained_residue")
+    return isinstance(entries, list) and bool(entries) and all(
+        isinstance(entry, dict) and isinstance(entry.get("path"), str) for entry in entries
+    )
+
+
 def pending_residue(previous, home):
     if previous.get("codex_home") != str(home):
         return {}
     pending = {}
     for uuid, result in previous.get("results", {}).items():
-        if (re.fullmatch(UUID, uuid) and result.get("status") in {"deleted", "residue_pending"}
-                and result.get("retained_residue")):
+        if is_pending_residue(uuid, result):
             old_candidate = previous.get("candidates", {}).get(uuid, {})
             pending[uuid] = {**result, "original_rollout_path": result.get(
                 "original_rollout_path", old_candidate.get("rollout_path"),
@@ -1616,7 +1814,7 @@ def pending_residue(previous, home):
 
 
 def retry_residue(home, uuid, previous):
-    pending_paths = {normalized(entry["path"]) for entry in previous["retained_residue"]}
+    pending_paths = {normalized(entry["path"]): entry for entry in previous["retained_residue"]}
     original = previous.get("original_rollout_path")
     if not native_rollout_is_scoped(home, uuid, original):
         original = None
@@ -1626,7 +1824,7 @@ def retry_residue(home, uuid, previous):
         removed, skipped = remove_residue(home, uuid, original, pending_paths=pending_paths)
         # An existing protected or unrecognized path is deliberately left pending.
         observed = set(removed) | {item["path"] for item in skipped}
-        skipped.extend({"path": str(path), "reason": "unverified_residue_path"}
+        skipped.extend({**pending_paths[path], "reason": "unverified_residue_path"}
                        for path in sorted(pending_paths)
                        if str(path) not in observed and (path.exists() or path.is_symlink()))
     except (OSError, sqlite3.Error) as error:
@@ -1636,22 +1834,47 @@ def retry_residue(home, uuid, previous):
             "retained_residue": skipped}
 
 
+def load_pending_homes(pending_file, latest):
+    if pending_file.exists():
+        homes = read_json(pending_file)
+        if not isinstance(homes, dict) or any(
+            not isinstance(entries, dict) or not all(
+                is_pending_residue(uuid, result) for uuid, result in entries.items()
+            ) for entries in homes.values()
+        ):
+            raise CleanupError("invalid pending-residue ledger")
+        return homes
+    if not latest.exists():
+        return {}
+    previous = read_json(latest)
+    home = previous.get("codex_home")
+    if not isinstance(home, str) or not Path(home).is_absolute():
+        return {}
+    # Legacy reports may lack an identity. Preserve the records for inspection
+    # without attributing the old native deletion to whatever is on disk today.
+    return {str(normalized(home)): pending_residue(previous, Path(home))}
+
+
 def apply_sessions(args, home, now, auth, ledger):
     target = ledger / f"run-{time.time_ns()}.json"
     latest = ledger / "latest.json"
+    pending_file = ledger / "pending-residues.json"
     with ledger_lock(ledger, "sessions", apply=True):
         inventory = SessionInventory(home, now, args.inactive_days, args.handoff_root)
-        pending = pending_residue(read_json(latest), home) if latest.exists() else {}
+        homes = load_pending_homes(pending_file, latest)
+        pending = homes.setdefault(str(home), {})
         report = inventory.report()
         candidates = preview_candidates(args.from_preview, home) if args.from_preview else report["candidates"]
+        selected = candidates.keys() if args.from_preview else candidates.keys() | pending.keys()
         report.update(status="partial", timestamp=iso_now(), requirement_id=args.requirement_id,
-                      authorization_id=None, results=dict(pending), container_free_delta_bytes=0)
+                      authorization_id=None, results={}, container_free_delta_bytes=0)
         if auth:
             report.update(auth)
         before = filesystem_free(home)
+        atomic_json(pending_file, homes)
         atomic_json(target, report)
         partial = False
-        for uuid in sorted(candidates.keys() | pending.keys()):
+        for uuid in sorted(selected):
             try:
                 if uuid in pending:
                     result = retry_residue(home, uuid, pending[uuid])
@@ -1659,6 +1882,12 @@ def apply_sessions(args, home, now, auth, ledger):
                     result = delete_session(args, home, uuid, candidates[uuid])
             except (OSError, sqlite3.Error, CleanupError) as error:
                 result = {**retained("session_cleanup_failed"), "error": str(error)}
+            if result["status"] in {"deleted", "residue_pending"}:
+                if result["retained_residue"]:
+                    pending[uuid] = result
+                else:
+                    pending.pop(uuid, None)
+                atomic_json(pending_file, homes)
             report["results"][uuid] = result
             partial |= result.get("reason") in {
                 "native_delete_failed", "native_delete_incomplete", "session_cleanup_failed",
