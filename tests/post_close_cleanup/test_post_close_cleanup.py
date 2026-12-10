@@ -1892,3 +1892,101 @@ def test_name_only_acceptance_table_requires_unique_name_for_followup(tickets, d
     assert worktree.exists() == duplicate_name
     if duplicate_name:
         assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+
+def test_unlabeled_ci_retry_does_not_establish_acceptance(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    table = "## CI\n| ID | Status |\n| --- | --- |\n"
+    write_json(roots["fixtures"] / "42.json", {
+        "number": 42, "state": "CLOSED", "body": "Task description",
+        "comments": [{"body": table + f"| lint | {outcome} |"} for outcome in ("FAIL", "PASS")],
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+
+def test_name_only_failure_marks_body_and_comment_criteria(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    table = "## 验收\n| ID | Name | Result |\n| --- | --- | --- |\n"
+    issue = {
+        "number": 42, "state": "CLOSED", "body": table + "| A | 启动检查 | PASS |",
+        "comments": [
+            {"body": table + "| B | 启动检查 | PASS |"},
+            {"body": "## 验收\n| Name | Result |\n| --- | --- |\n| 启动检查 | FAIL |"},
+            {"body": "验收 A：PASS"},
+        ],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"].append({"body": "验收 B：PASS"})
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+def test_comment_table_id_resolves_prior_plain_acceptance_verdict(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    issue = {
+        "number": 42, "state": "CLOSED", "body": "Task description",
+        "comments": [{"body": "验收 A：FAIL"}],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"].append({"body": "## 验收\n| ID | Result |\n| --- | --- |\n| A | PASS |"})
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+def test_rollback_criterion_heading_does_not_establish_acceptance(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    issue = {
+        "number": 42, "state": "CLOSED", "body": "## Rollback criterion\n- [x] Error rate above threshold",
+        "comments": [],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["body"] = "## 功能验收\n- [x] Verified"
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize("checkbox", [
+    "回执检查：FAIL（实际超时，期望 PASS：已确认）",
+    "回执检查 FAIL (实际超时 (期望 PASS: 已确认))",
+], ids=["fullwidth-parentheses", "nested-ascii-parentheses"])
+def test_checked_verdict_ignores_outcomes_inside_parentheses(tickets, checkbox):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    issue = {
+        "number": 42, "state": "CLOSED", "body": f"## 验收\n- [x] {checkbox}",
+        "comments": [],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"] = [{"body": "验收 回执检查：PASS"}]
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
