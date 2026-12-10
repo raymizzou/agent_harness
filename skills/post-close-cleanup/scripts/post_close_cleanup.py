@@ -462,10 +462,10 @@ def checked_verdict(title):
         outcome = verdict["outcome"].upper()
         if verdict["separator"].isspace():
             closing = parenthetical_ends.get(note_start)
-            parenthetical = (outcome in {"FAIL", "N/A"} and not trailing_note and closing is not None
+            parenthetical = (not trailing_note and closing is not None
                              and not title[closing:].strip().rstrip(punctuation).strip())
             punctuated = note.startswith((":", "：", "—", "–", ";", "；")) or remainder.startswith(" - ")
-            valid = parenthetical or punctuated or (terminal and outcome in {"FAIL", "N/A"})
+            valid = parenthetical or punctuated or (terminal and outcome in {"FAIL", "N/A", "USER_ACCEPTED"})
         else:
             valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
         if valid:
@@ -510,7 +510,7 @@ def acceptance_items(section, *, tables_only=False):
             aliases = {criterion_label(title)} - {""}
             if bullet[1]:
                 aliases.add(bullet[1])
-            yield line.start(), line.end(), None, aliases, outcome, False, False
+            yield line.start(), line.end(), None, aliases, outcome, False, False, False
         elif index + 1 < len(lines):
             headers = [criterion_label(cell) for cell in table_cells(line[0])]
             separator = table_cells(lines[index + 1][0])
@@ -552,7 +552,7 @@ def acceptance_items(section, *, tables_only=False):
                         labeled_table or any(ACCEPTANCE_ROW_LABEL.match(alias)
                                              for alias in aliases | {explicit_id or ""})
                     )
-                    yield row.start(), row.end(), explicit_id, aliases, outcome, labeled, pre_acceptance
+                    yield row.start(), row.end(), explicit_id, aliases, outcome, labeled, bool(result_columns), pre_acceptance
                     index += 1
                 continue
         index += 1
@@ -618,7 +618,7 @@ def accepted(data, states):
             for line in re.finditer(r"(?m)^.+$", section):
                 if line[0].strip() and not positive_summary(line[0]):
                     last_criterion = max(last_criterion, start + line.end())
-        for item_start, item_end, explicit_id, aliases, outcome, _, _ in entries:
+        for item_start, item_end, explicit_id, aliases, outcome, _, _, _ in entries:
             if outcome == "UNCHECKED":
                 return False
             key = start + item_start
@@ -626,24 +626,10 @@ def accepted(data, states):
             inline_by_start[key] = outcome
             last_criterion = max(last_criterion, start + item_end)
 
-    summary = None
-    comments = list(issue_comments(data))
-    comment_rows = {}
-    offset = len(body) + 1
-    for comment in comments:
-        next_row_start = None
-        for start, end, explicit_id, aliases, outcome, labeled, pre in acceptance_items(comment, tables_only=True):
-            if not pre:
-                comment_rows[offset + start] = (explicit_id, aliases, outcome, labeled, start != next_row_start)
-            next_row_start = end + 1
-        offset += len(comment) + 1
-
-    seen_in_table = set()
-    for start, raw_line in acceptance_lines([body, *comments]):
-        if start in comment_rows:
-            explicit_id, aliases, outcome, labeled, starts_table = comment_rows[start]
-            if starts_table:
-                seen_in_table.clear()
+    def record_table(rows):
+        seen_in_table = set()
+        table_outcomes = {}
+        for start, explicit_id, aliases, outcome, labeled, has_results in sorted(rows, key=lambda row: row[1] is None):
             if explicit_id is not None:
                 matches = id_index.get(explicit_id, set())
                 if not matches:
@@ -656,6 +642,8 @@ def accepted(data, states):
                 matches = raw_matches - seen_in_table
                 new_key = f"row:{start}"
                 can_create = (labeled or bool(raw_matches & seen_in_table)) and (bool(aliases) or outcome is not None)
+            if has_results and outcome is None:
+                outcome = "PENDING"
             if len(matches) == 1:
                 key = next(iter(matches))
             elif matches:
@@ -668,13 +656,42 @@ def accepted(data, states):
                 continue
             if explicit_id is not None or key not in slot_verdict:
                 register_slot(key, explicit_id, aliases)
-            if explicit_id is not None and key in seen_in_table:
-                if outcome is None:
-                    outcome = "PENDING"
-                elif outcome in POSITIVE_VERDICTS and slot_verdict[key] not in POSITIVE_VERDICTS:
-                    continue
             seen_in_table.add(key)
-            record_outcome(key, outcome)
+            if outcome is not None:
+                table_outcomes.setdefault(key, []).append(outcome)
+        for key, outcomes in table_outcomes.items():
+            combined = next((result for result in ("FAIL", "UNJUSTIFIED_N/A", "PENDING") if result in outcomes),
+                            outcomes[-1])
+            record_outcome(key, combined)
+
+    summary = None
+    comments = list(issue_comments(data))
+    comment_tables = {}
+    continuation_rows = set()
+    offset = len(body) + 1
+    for comment in comments:
+        next_row_start = None
+        for start, end, explicit_id, aliases, outcome, labeled, has_results, pre in acceptance_items(
+            comment, tables_only=True,
+        ):
+            if pre:
+                next_row_start = None
+                continue
+            row_start = offset + start
+            if start != next_row_start:
+                rows = []
+                comment_tables[row_start] = rows
+            else:
+                continuation_rows.add(row_start)
+            rows.append((row_start, explicit_id, aliases, outcome, labeled, has_results))
+            next_row_start = end + 1
+        offset += len(comment) + 1
+
+    for start, raw_line in acceptance_lines([body, *comments]):
+        if start in continuation_rows:
+            continue
+        if start in comment_tables:
+            record_table(comment_tables[start])
             continue
         if start in inline_by_start:
             record_outcome(start, inline_by_start[start])
@@ -690,26 +707,44 @@ def accepted(data, states):
                      line, re.IGNORECASE):
             summary = "FAIL"
             continue
-        verdict = VERDICT.match(line)
-        if not verdict:
+        first = VERDICT.match(line)
+        if not first:
             continue
-        raw_label = verdict["label"]
-        later_verdicts = list(DELIMITED_VERDICT.finditer(line, verdict.end()))
+        candidates = [(first["label"], first)]
+        later_verdicts = list(DELIMITED_VERDICT.finditer(line, first.end()))
         if later_verdicts:
             depths, _ = parenthetical_positions(line)
-            for later in reversed(later_verdicts):
+            for later in later_verdicts:
                 if depths[later.start()]:
                     continue
                 note = line[later.end():].strip()
-                if not note.rstrip(".。!！;；") or note.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")):
-                    raw_label, verdict = line[:later.start()], later
-                    break
-        label = criterion_label(raw_label)
+                if (not note.rstrip(".。!！;；")
+                        or note.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；"))):
+                    candidates.append((line[:later.start()], later))
+
+        first_is_delimited = re.search(r"(?:->|[—–:：=|→]|-\s)\s*$", first["label"])
+        registered = None
+        for raw_label, candidate in candidates:
+            label = criterion_label(raw_label)
+            prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
+            if prefix:
+                label = criterion_label(label[prefix.end():])
+            matches = alias_index.get(label, set())
+            selection = (label, prefix, matches, candidate)
+            if matches:
+                registered = selection
+            if candidate is first:
+                fallback = selection
+            elif not first_is_delimited:
+                gap = line[first.end():candidate.start()].strip()
+                unpunctuated_prose = not gap.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；", ".", "。"))
+                if unpunctuated_prose and (
+                    not gap or disposition(candidate, line) not in POSITIVE_VERDICTS
+                    or re.fullmatch(r"(?:或|or|/)\s*(?:PASS|FAIL|USER_ACCEPTED|N/A)", gap, re.IGNORECASE)
+                ):
+                    fallback = selection
+        label, prefix, matches, verdict = registered or fallback
         outcome = disposition(verdict, line)
-        prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
-        if prefix:
-            label = criterion_label(label[prefix.end():])
-        matches = alias_index.get(label, set())
         if len(matches) == 1:
             record_outcome(next(iter(matches)), outcome)
         elif matches:
