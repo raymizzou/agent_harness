@@ -1266,3 +1266,197 @@ def test_codex_pending_residue_survives_another_home_using_same_ledger(pending_r
     assert not residue.exists()
     assert replay["results"][uid(1)]["removed_residue"] == [str(residue)]
     assert calls.read_text().splitlines() == [uid(1)]
+
+
+@pytest.mark.parametrize("reason,freed", [("", False), ("Docs only", True)])
+def test_comment_table_uses_only_its_reason_column(tickets, reason, freed):
+    repo, roots, args = tickets
+    source = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    write_json(roots["fixtures"] / "42.json", {
+        "number": 42, "state": "CLOSED", "body": "## Acceptance\n1. A\n2. B",
+        "comments": [{"body": (
+            "| ID | Result | Reason | Reviewer |\n| --- | --- | --- | --- |\n"
+            f"| A | PASS | | QA |\n| B | N/A | {reason} | QA |"
+        )}],
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert source.exists() == (not freed)
+
+
+@pytest.mark.parametrize("checkbox,comments,freed", [
+    ("A：FAIL", [], False),
+    ("A：N/A", [], False),
+    ("A：N/A（No deployment applies）", [], True),
+    ("A：FAIL", [{"body": "验收 A：PASS"}], True),
+])
+def test_checked_acceptance_preserves_explicit_verdict(tickets, checkbox, comments, freed):
+    repo, roots, args = tickets
+    source = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    write_json(roots["fixtures"] / "42.json", {
+        "number": 42, "state": "CLOSED", "body": f"## Acceptance\n- [x] {checkbox}",
+        "comments": comments,
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert source.exists() == (not freed)
+
+
+def test_configured_handoff_root_can_be_a_git_repository(tmp_path):
+    home = tmp_path / "codex"
+    home.mkdir()
+    threads(home, [thread(1, parent=uid(2)), thread(2), thread(3)])
+    root = tmp_path / "tasks"
+    root.mkdir()
+    git(root, "init", "-b", "main")
+    task = root / "issue42"
+    task.mkdir()
+    (task / "HANDOVER.md").write_text(f"Resume {uid(1)}")
+    result = session_cli(home, "--handoff-root", root)
+    assert set(result["candidates"]) == {uid(3)}
+    assert "handoff_referenced" in result["retained"][uid(1)]["reasons"]
+    assert f"ancestor_of_retained:{uid(1)}" in result["retained"][uid(2)]["reasons"]
+
+
+def test_codex_retry_detects_a_rewrite_with_restored_mtime(pending_residue_fixture):
+    home, residue, args, calls = pending_residue_fixture
+    initial = residue.stat()
+    replacement = b"x" * initial.st_size
+    residue.write_bytes(replacement)
+    os.utime(residue, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+    current = residue.stat()
+    assert (current.st_ino, current.st_size, current.st_mtime_ns) == (
+        initial.st_ino, initial.st_size, initial.st_mtime_ns,
+    )
+
+    result = session_cli(home, *args, "--apply", code=1)
+    entry, = result["results"][uid(1)]["retained_residue"]
+    assert entry["reason"] == "replaced_or_modified_after_delete"
+    assert entry["identity"]["dev"] == initial.st_dev
+    assert entry["identity"]["ctime_ns"] == initial.st_ctime_ns
+    assert entry["identity"]["sha256"] == hashlib.sha256(b"expected old residue").hexdigest()
+    assert residue.read_bytes() == replacement
+    assert calls.read_text().splitlines() == [uid(1)]
+
+
+def compressed_fixture(source, archive):
+    zstd = shutil.which("zstd")
+    if not zstd:
+        pytest.skip("zstd is required for the archive fixture")
+    subprocess.run([zstd, "-q", "-o", archive, source], check=True)
+    Path(f"{archive}.sha256").write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + "\n")
+    return zstd
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_ticket_raw_zstd_recovers_one_exact_file(tickets, tmp_path, matching):
+    _, roots, args = tickets
+    task = roots["evidence"] / "issue42-task"
+    task.mkdir()
+    observation = task / "observation.json"
+    observation.write_bytes(b"original observation")
+    independent = task / "separate-evidence.txt"
+    independent.write_bytes(b"unrelated evidence")
+    source = tmp_path / "archive-source"
+    source.write_bytes(b"original observation" if matching else b"modified observation")
+    archive = tmp_path / "observation.json.zst"
+    compressed_fixture(source, archive)
+    write_json(task / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(observation)],
+        "requires_archive": {str(observation): str(archive)},
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    report = ticket_ledger(roots)["paths"][str(observation)]
+    if matching:
+        assert report["status"] == "freed" and not observation.exists()
+    else:
+        assert report["reason"] == "archive_recovery_unverified"
+        assert observation.read_bytes() == b"original observation"
+    assert independent.read_bytes() == b"unrelated evidence"
+    assert archive.is_file() and Path(f"{archive}.sha256").is_file()
+
+
+def test_ticket_archives_can_use_members_relative_to_candidate_root(tickets, tmp_path):
+    import tarfile
+
+    _, roots, args = tickets
+    task = roots["evidence"] / "issue42-task"
+    observations = task / "observations"
+    observations.mkdir(parents=True)
+    final = observations / "final.json"
+    final.write_text("final observation")
+    archive = tmp_path / "evidence.tar"
+    with tarfile.open(archive, "w") as output:
+        output.add(final, arcname=final.relative_to(roots["evidence"]))
+    Path(f"{archive}.sha256").write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + "\n")
+    write_json(task / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(observations)],
+        "requires_archive": {str(observations): str(archive)},
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not observations.exists() and archive.is_file()
+    assert ticket_ledger(roots)["paths"][str(observations)]["status"] == "freed"
+
+
+@pytest.mark.parametrize("replace_before_remove", [False, True])
+def test_ticket_archive_index_is_reused_and_invalidated(tickets, tmp_path, replace_before_remove):
+    import io
+    import tarfile
+
+    _, roots, args = tickets
+    task = roots["evidence"] / "issue42-task"
+    candidates = [task / name for name in ("first", "second")]
+    for candidate in candidates:
+        candidate.mkdir(parents=True)
+        (candidate / "observation.json").write_bytes(b"archived contents")
+
+    def make_archive(name, payload):
+        raw = tmp_path / f"{name}.tar"
+        with tarfile.open(raw, "w") as output:
+            for candidate in candidates:
+                info = tarfile.TarInfo(f"{candidate.name}/observation.json")
+                info.size = len(payload)
+                output.addfile(info, io.BytesIO(payload))
+        compressed = tmp_path / f"{name}.tar.zst"
+        return compressed, compressed_fixture(raw, compressed)
+
+    archive, zstd = make_archive("observations", b"archived contents")
+    replacement, _ = make_archive("replacement", b"modified contents")
+    write_json(task / "STATE.json", {
+        "issue_number": 42, "registered_paths": list(map(str, candidates)),
+        "requires_archive": {str(path): str(archive) for path in candidates},
+    })
+    trace = tmp_path / "decodes"
+    stub = executable(tmp_path / "bin/zstd", f"""
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if args == ["-dc", "--", {str(archive)!r}]:
+    with Path({str(trace)!r}).open("a") as log:
+        log.write("decoded" + chr(10))
+os.execv({zstd!r}, ["zstd", *args])
+""")
+    if replace_before_remove:
+        executable(stub.parent / "lsof", f"""
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+replacement = Path({str(replacement)!r})
+if args[-1] in {list(map(str, candidates))!r} and replacement.exists():
+    replacement.replace({str(archive)!r})
+    Path({str(replacement) + '.sha256'!r}).replace({str(archive) + '.sha256'!r})
+os.execv({shutil.which('lsof')!r}, ["lsof", *args])
+""")
+    env = {**os.environ, "PATH": str(stub.parent) + os.pathsep + os.environ["PATH"]}
+    cli(*args, "--issue", 42, "--apply", "--no-writeback", env=env, code=int(replace_before_remove))
+    report = ticket_ledger(roots)["paths"]
+    if replace_before_remove:
+        assert len(trace.read_text().splitlines()) == 2
+        for path in candidates:
+            assert (path / "observation.json").read_bytes() == b"archived contents"
+            assert report[str(path)]["reason"] == "archive_recovery_unverified"
+    else:
+        assert len(trace.read_text().splitlines()) == 1
+        assert all(not path.exists() and report[str(path)]["status"] == "freed" for path in candidates)

@@ -264,11 +264,15 @@ def issue_data(args, repo, issue):
     return data
 
 
+def issue_comments(data):
+    for comment in data.get("comments") or []:
+        body = comment.get("body") or ""
+        if not body.lstrip().startswith("<!-- post-close-cleanup:host="):
+            yield body
+
+
 def issue_text(data):
-    return "\n".join([data.get("body") or "", *(
-        comment.get("body") or "" for comment in (data.get("comments") or [])
-        if not (comment.get("body") or "").lstrip().startswith("<!-- post-close-cleanup:host=")
-    )])
+    return "\n".join([data.get("body") or "", *issue_comments(data)])
 
 
 def api_comments(output):
@@ -369,20 +373,29 @@ def table_cells(line):
     return [part.strip() for part in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
 
 
-def acceptance_items(section):
+def acceptance_items(section, *, tables_only=False):
     """Yield each declared criterion and its optional inline outcome."""
     lines = list(re.finditer(r"(?m)^.*$", section))
     index = 0
     while index < len(lines):
         line = lines[index]
         bullet = re.match(r" *(?:[-*+] |([0-9]+)[.)] )(.+)$", line[0])
-        if bullet:
+        if bullet and not tables_only:
             value = bullet[2].strip()
             checkbox = re.match(r"\[([ xX])\]\s*", value)
-            aliases = {criterion_label(value[checkbox.end():] if checkbox else value)}
+            title = value[checkbox.end():] if checkbox else value
+            outcome = None
+            if checkbox:
+                outcome = "UNCHECKED" if checkbox[1] == " " else "PASS"
+                inline = VERDICT.match(title)
+                if outcome == "PASS" and inline and (
+                    re.search(r"[:：=]\s*[`*]*$", inline["label"]) or not title[inline.end():].strip(" `*")
+                ):
+                    outcome = disposition(inline, title)
+                    title = inline["label"]
+            aliases = {criterion_label(title)}
             if bullet[1]:
                 aliases.add(bullet[1])
-            outcome = ("UNCHECKED" if checkbox[1] == " " else "PASS") if checkbox else None
             yield line.start(), line.end(), aliases - {""}, outcome
         elif index + 1 < len(lines):
             headers = [criterion_label(cell) for cell in table_cells(line[0])]
@@ -398,7 +411,8 @@ def acceptance_items(section):
                     "result", "status", "outcome", "结果", "結果", "状态", "狀態", "结论", "結論",
                 }]
                 reason_columns = [i for i, header in enumerate(headers) if header in {
-                    "reason", "justification", "notes", "理由", "原因", "备注", "備註", "说明", "說明",
+                    "reason", "basis", "justification", "note", "notes",
+                    "理由", "原因", "备注", "備註", "说明", "說明",
                 }]
                 index += 2
                 while index < len(lines) and (cells := table_cells(lines[index][0])):
@@ -453,10 +467,27 @@ def accepted(data, states):
     verdicts = {}
     extra_verdicts = {}
     summary = None
+    comments = list(issue_comments(data))
+    comment_rows = {}
+    offset = len(body) + 1
+    for comment in comments:
+        for start, _, aliases, outcome in acceptance_items(comment, tables_only=True):
+            comment_rows[offset + start] = (aliases, outcome)
+        offset += len(comment) + 1
+
     offset = 0
-    for raw_line in issue_text(data).splitlines(keepends=True):
+    for raw_line in "\n".join([body, *comments]).splitlines(keepends=True):
         start = offset
         offset += len(raw_line)
+        if start in comment_rows:
+            aliases, outcome = comment_rows[start]
+            if outcome:
+                matches = set().union(*(slots.get(alias, set()) for alias in aliases))
+                if len(matches) == 1:
+                    verdicts[next(iter(matches))] = outcome
+                elif aliases:
+                    extra_verdicts[min(aliases)] = outcome
+            continue
         if start in declared:
             _, inline = declared[start]
             if inline:
@@ -523,7 +554,7 @@ def database_or_archive(path):
     name = path.name.lower()
     return (bool(re.search(r"\.(?:sqlite3?|db)(?:$|[-.])", name))
             or name.endswith(("-wal", "-shm", ".tar", ".tgz", ".zip", ".zst", ".sha256",
-                              ".tar.gz", ".tar.bz2", ".tar.xz", ".tbz", ".tbz2", ".txz"))
+                              ".tar.gz", ".tar.bz2", ".tar.xz", ".tbz", ".tbz2", ".txz", ".tzst"))
             or name in {"archive", "archives"})
 
 
@@ -570,46 +601,73 @@ def archived_files(tar):
     return files
 
 
-def archive_file_index(archive, zstd):
+def archive_contents(archive, zstd, *, raw=False):
     if zstd is None:
         with tarfile.open(archive, "r:*") as tar:
             return archived_files(tar)
     with subprocess.Popen([zstd, "-dc", "--", archive], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as decoder:
         with decoder.stdout as stream:
-            with tarfile.open(fileobj=stream, mode="r|") as tar:
-                files = archived_files(tar)
-            while stream.read(1024 * 1024):
-                pass
+            if raw:
+                size = 0
+                digest = hashlib.sha256()
+                while block := stream.read(1024 * 1024):
+                    size += len(block)
+                    digest.update(block)
+                contents = (size, digest.hexdigest())
+            else:
+                with tarfile.open(fileobj=stream, mode="r|") as tar:
+                    contents = archived_files(tar)
+                while stream.read(1024 * 1024):
+                    pass
         if decoder.wait():
             raise tarfile.TarError("could not decompress the archive")
-        return files
+        return contents
 
 
-def archive_verified(candidate, rule):
+def archive_stat_key(info):
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+
+def archive_verified(candidate, rule, roots, cache):
     if isinstance(rule, dict):
         rule = rule.get("archive") or rule.get("archive_path")
     if not isinstance(rule, str) or not Path(rule).expanduser().is_absolute():
         return False
     archive = normalized(rule)
-    if (intersects(candidate, archive) or symlinked(archive) or not archive.is_file()
-            or symlinked(candidate)):
+    if intersects(candidate, archive) or symlinked(archive) or symlinked(candidate):
         return False
     try:
+        archive_stat = archive.lstat()
         checksum = Path(f"{archive}.sha256").read_text().split()
-        if (not checksum or archive.stat().st_size == 0 or not re.fullmatch(r"[0-9a-fA-F]{64}", checksum[0])
-                or sha256(archive) != checksum[0].lower()):
+        if (not stat.S_ISREG(archive_stat.st_mode) or not archive_stat.st_size or not checksum
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", checksum[0])):
             return False
-        zstd = None
-        if archive.suffix == ".zst":
-            zstd = shutil.which("zstd")
-            if not zstd or run(zstd, "-t", "--", archive).returncode:
+        directory = candidate.is_dir()
+        raw = archive.suffix == ".zst" and not archive.name.endswith((".tar.zst", ".tzst"))
+        if raw and not candidate.is_file():
+            return False
+
+        key = (archive, *archive_stat_key(archive_stat))
+        expected = checksum[0].lower()
+        version = (archive_stat.st_ctime_ns, expected)
+        cached = cache.get(key)
+        if cached is None or cached[0] != version:
+            if sha256(archive) != expected:
                 return False
-        if subprocess.run(["tar", "-tf", archive], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode:
-            return False
-        files = archive_file_index(archive, zstd)
-        root = candidate if candidate.is_dir() else candidate.parent
+            zstd = None
+            if archive.suffix in {".zst", ".tzst"}:
+                zstd = shutil.which("zstd")
+                if not zstd or run(zstd, "-t", "--", archive).returncode:
+                    return False
+            if not raw and subprocess.run(["tar", "-tf", archive], stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL).returncode:
+                return False
+            contents = archive_contents(archive, zstd, raw=raw)
+            cache[key] = (version, contents)
+        else:
+            contents = cached[1]
+
         observed = {}
         for path in walk(candidate, include_git=True):
             info = path.lstat()
@@ -619,14 +677,21 @@ def archive_verified(candidate, rule):
                 return False
             digest = sha256(path)
             current = path.lstat()
-            if file_identity(info) != file_identity(current) or info.st_ctime_ns != current.st_ctime_ns:
+            if archive_stat_key(info) != archive_stat_key(current) or info.st_ctime_ns != current.st_ctime_ns:
                 return False
-            observed[PurePosixPath(path.relative_to(root).as_posix())] = (info.st_size, digest)
-        prefixes = [PurePosixPath(".")]
-        if candidate.is_dir():
-            prefixes.append(PurePosixPath(candidate.name))
-        return any(all(files.get(prefix / path) == identity for path, identity in observed.items())
-                   for prefix in prefixes)
+            observed[path] = (info.st_size, digest)
+
+        current_archive_stat = archive.lstat()
+        if (archive_stat_key(current_archive_stat) != archive_stat_key(archive_stat)
+                or current_archive_stat.st_ctime_ns != archive_stat.st_ctime_ns):
+            return False
+        if raw:
+            return observed.get(candidate) == contents
+        bases = {candidate.parent, *(root for root in roots if contains(root, candidate))}
+        if directory:
+            bases.add(candidate)
+        return any(all(contents.get(PurePosixPath(path.relative_to(base).as_posix())) == identity
+                       for path, identity in observed.items()) for base in bases)
     except (OSError, ValueError, EOFError, tarfile.TarError):
         return False
 
@@ -718,7 +783,7 @@ class TicketPathRules:
         for root, (_, state, _) in root_records.items():
             if state.get("requires_archive") is True and not list(recorded_paths(state)):
                 self.archives.setdefault(root, state.get("archive") or state.get("archive_path"))
-        self.verified = {path for path, rule in self.archives.items() if archive_verified(path, rule)}
+        self.verified = {path for path, rule in self.archives.items() if cleanup.verify_archive(path, rule)}
         self.disposable = {
             normalized(value) for state, _ in related for entry in objects(state)
             for value in items(entry.get("disposable_paths"))
@@ -812,6 +877,7 @@ class TicketCleanup:
     def __init__(self, args):
         self.args = args
         self.root, self.repo = repo_identity(args)
+        self.archive_cache = {}
         self.roots = [Path(path).expanduser().resolve() for path in args.worktree_root + args.evidence_root]
         self.ledger = Path(args.ledger_dir or state_home() / "post-close-cleanup" / "tickets"
                            / self.repo.replace("/", "__")).expanduser().resolve()
@@ -859,6 +925,9 @@ class TicketCleanup:
         if args.archive_manifest:
             self.protected.add(normalized(args.archive_manifest))
         self.protected.update(path.resolve() for path in list(self.protected))
+
+    def verify_archive(self, candidate, rule):
+        return archive_verified(candidate, rule, self.roots, self.archive_cache)
 
     def path_numbers(self, path):
         confirmed_worktree = path in self.worktrees or (
@@ -1052,7 +1121,7 @@ class TicketCleanup:
                     copy_root = path
                 blocking = rules.contains_boundary(path)
                 for child in sorted(path.iterdir()):
-                    if child.is_symlink() or child.is_dir():
+                    if child.is_symlink() or child.is_dir() or child in rules.verified:
                         blocking |= assess(child, cache, copy_root) == "retained"
                     elif why := rules.reason(child):
                         outcomes[child] = retained(why)
@@ -1069,6 +1138,10 @@ class TicketCleanup:
                 else:
                     outcomes[path] = {"status": "eligible", "kind": "copy"}
                     copy_contexts[path] = (copy_root, cache)
+            elif path.is_file() and path in rules.verified:
+                outcomes[path] = retained("active_or_service_referenced") if in_use(path) else {
+                    "status": "eligible", "kind": "archive_file",
+                }
             else:
                 outcomes[path] = retained("sole_or_unverified_evidence")
             return outcomes[path]["status"]
@@ -1097,7 +1170,7 @@ class TicketCleanup:
         copy_root, cache = copy_context
         if rules.contains_boundary(path):
             raise CleanupError("candidate contains a protected subtree")
-        if any(intersects(path, root) and root.exists() and not archive_verified(root, rule)
+        if any(intersects(path, root) and root.exists() and not self.verify_archive(root, rule)
                for root, rule in rules.archives.items()):
             raise CleanupError("archive_recovery_unverified")
         for item in walk(path):
@@ -1122,6 +1195,8 @@ class TicketCleanup:
                 else:
                     cache_path.unlink()
             checked("git", "-C", self.root, "worktree", "remove", path)
+        elif kind == "archive_file":
+            path.unlink()
         else:
             shutil.rmtree(path)
 
@@ -1456,7 +1531,7 @@ def handoff_references(roots):
                         raise CleanupError("handoff state is not an object")
                     if closed_handoff(state):
                         continue
-                worktree = (path / ".git").exists()
+                worktree = path != root and (path / ".git").exists()
                 for child in path.iterdir():
                     if child.name in ignored:
                         continue
@@ -1724,6 +1799,42 @@ def residue_paths(home, uuid, raw_path):
     return sorted(path for path in found if path.is_file() and not symlinked(path))
 
 
+def residue_identity(info):
+    return {**file_identity(info), "dev": info.st_dev, "ctime_ns": info.st_ctime_ns}
+
+
+def retained_residue_record(path, previous, info, reason):
+    if previous is not None:
+        return {**previous, "reason": reason}
+    record = {"path": str(path), "reason": reason}
+    if info is not None:
+        identity = residue_identity(info)
+        try:
+            digest = sha256(path)
+            if residue_identity(path.lstat()) == identity:
+                identity["sha256"] = digest
+        except OSError:
+            pass
+        record["identity"] = identity
+    return record
+
+
+def residue_retry_reason(path, previous, info):
+    current = residue_identity(info)
+    recorded = previous.get("identity")
+    if not isinstance(recorded, dict) or not current.keys() <= recorded.keys():
+        return "unverified_residue_identity"
+    if any(recorded[key] != value for key, value in current.items()):
+        return "replaced_or_modified_after_delete"
+    if "sha256" in recorded:
+        try:
+            if sha256(path) != recorded["sha256"]:
+                return "replaced_or_modified_after_delete"
+        except OSError:
+            return "unverified_residue_identity"
+    return None
+
+
 def remove_residue(home, uuid, original_path, *, pending_paths=None):
     removed = []
     skipped = []
@@ -1731,31 +1842,25 @@ def remove_residue(home, uuid, original_path, *, pending_paths=None):
         previous = pending_paths.get(path) if pending_paths is not None else None
         if pending_paths is not None and previous is None:
             continue
-        record = {"path": str(path)} if previous is None else dict(previous)
+        info = None
         try:
             info = path.lstat()
-            identity = file_identity(info)
-            if previous is None:
-                record["identity"] = identity
-            elif "identity" not in previous:
-                skipped.append({**record, "reason": "unverified_residue_identity"})
-                continue
-            elif previous["identity"] != identity:
-                skipped.append({**record, "reason": "replaced_or_modified_after_delete"})
+            if previous is not None and (reason := residue_retry_reason(path, previous, info)):
+                skipped.append(retained_residue_record(path, previous, info, reason))
                 continue
             own_lock = home / "thread-writer-locks" / f"{uuid}.lock"
             if ((path != own_lock and own_lock.exists())
                     or not verify_absent(home, uuid)
                     or in_use(path, recursive=False)
                     or not unchanged_file(path, info)):
-                skipped.append({**record, "reason": "active_or_changed_residue"})
+                skipped.append(retained_residue_record(path, previous, info, "active_or_changed_residue"))
                 continue
             path.unlink()
             removed.append(str(path))
         except FileNotFoundError:
             continue
         except (OSError, sqlite3.Error) as error:
-            skipped.append({**record, "reason": str(error)})
+            skipped.append(retained_residue_record(path, previous, info, str(error)))
     return removed, skipped
 
 
