@@ -397,9 +397,13 @@ DELIMITED_VERDICT = re.compile(
     r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
     re.IGNORECASE,
 )
+ENGLISH_EXPECTED = (
+    r"(?:^|[\s,，;；:：()（）—–\-])+expected\s+(?:result|status|outcome|output|value)"
+    r"|(?:^|[,，;；:：()（）—–\-])\s*expected"
+)
 EXPECTED_TAG = re.compile(
-    r"(?:^|[\s,，;；:：()（）—–\-])+(?:期望|预期|預期|expected)"
-    r"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值|result|status|outcome|output|value))?\s*$",
+    r"(?:(?:^|[\s,，;；:：()（）—–\-])+(?:期望|预期|預期)"
+    rf"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值))?|{ENGLISH_EXPECTED})\s*$",
     re.IGNORECASE,
 )
 ACTUAL_SUFFIX = re.compile(
@@ -409,8 +413,8 @@ ACTUAL_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 EXPECTED_SUFFIX = re.compile(
-    r"(?:^|[\s,，;；:：—–\-])+(?:期望|预期|預期|expected)"
-    r"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值|result|status|outcome|output|value))?"
+    r"(?:(?:^|[\s,，;；:：—–\-])+(?:期望|预期|預期)"
+    rf"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值))?|{ENGLISH_EXPECTED})"
     r"\s*(?:->|[—–:：=|→]|-\s|\s)+\s*(?:PASS|FAIL|USER_ACCEPTED|N/A)\s*$",
     re.IGNORECASE,
 )
@@ -465,20 +469,33 @@ def clean_verdict_label(raw_label):
     return raw_label
 
 
-def checked_verdict(title):
-    punctuation = ".。!！;；"
-    note_delimiters = ("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")
-    depths, parenthetical_ends = parenthetical_positions(title)
-    trailing = None
-    end = len(title.rstrip().rstrip(punctuation).rstrip())
+def plain_verdict_label(raw_label):
+    label = criterion_label(raw_label)
+    prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
+    if prefix:
+        label = criterion_label(label[prefix.end():])
+    return label, prefix
+
+
+def trailing_parenthetical_verdict(text, parenthetical_ends):
+    end = len(text.rstrip().rstrip(".。!！;；").rstrip())
     for opening, closing in parenthetical_ends.items():
         if closing == end:
-            clause = title[opening + 1:closing - 1].strip()
+            clause = text[opening + 1:closing - 1].strip()
             if verdict := re.match(
                 r"(?:result|status|outcome|验收|驗收|结果|結果|状态|狀態|结论|結論)\s*[:：=]\s*"
                 r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?!\w)", clause, re.IGNORECASE,
             ):
-                trailing = (opening, title[:opening].strip(), disposition(verdict, clause))
+                return opening, text[:opening].strip(), disposition(verdict, clause), verdict, clause
+    return None
+
+
+def checked_verdict(title):
+    punctuation = ".。!！;；"
+    note_delimiters = ("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")
+    depths, parenthetical_ends = parenthetical_positions(title)
+    trailing = trailing_parenthetical_verdict(title, parenthetical_ends)
+    whitespace_pass = None
 
     for verdict in reversed(list(CHECKBOX_VERDICT.finditer(title))):
         raw_label = title[:verdict.start()]
@@ -498,12 +515,20 @@ def checked_verdict(title):
             parenthetical = (not trailing_note and closing is not None
                              and not title[closing:].strip().rstrip(punctuation).strip())
             punctuated = note.startswith((":", "：", "—", "–", ";", "；")) or remainder.startswith(" - ")
+            if outcome == "PASS":
+                if whitespace_pass is None and (parenthetical or punctuated):
+                    whitespace_pass = (clean_verdict_label(raw_label).strip(), outcome)
+                continue
             valid = outcome in {"FAIL", "N/A", "USER_ACCEPTED"} and (parenthetical or punctuated or terminal)
         else:
             valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
         if valid:
-            return clean_verdict_label(raw_label).strip(), disposition(verdict, title)
-    return trailing[1:] if trailing is not None else (title, "PASS")
+            result = disposition(verdict, title)
+            if whitespace_pass is None or result not in POSITIVE_VERDICTS:
+                return clean_verdict_label(raw_label).strip(), result
+    if whitespace_pass is not None:
+        return whitespace_pass
+    return trailing[1:3] if trailing is not None else (title, "PASS")
 
 
 def table_disposition(cell, notes):
@@ -661,6 +686,8 @@ def accepted(data, states):
 
     def record_table(rows):
         pre_existing = set(slot_verdict)
+        labeled_ids = {explicit_id for _, explicit_id, _, _, labeled, _ in rows
+                       if explicit_id is not None and labeled}
         seen_in_table = set()
         table_ambiguous = set()
         table_outcomes = {}
@@ -679,7 +706,7 @@ def accepted(data, states):
                     matches = {slot for slot in alias_index.get(explicit_id, ())
                                if slot_explicit_id[slot] is None}
                 new_key = f"id:{explicit_id}"
-                can_create = labeled
+                can_create = labeled or explicit_id in labeled_ids
             else:
                 raw_matches = matching_aliases(aliases)
                 pre_matches = raw_matches & pre_existing
@@ -760,49 +787,63 @@ def accepted(data, states):
                      line, re.IGNORECASE):
             summary = "FAIL"
             continue
-        depths, _ = parenthetical_positions(line)
-        tokens = [token for token in VERDICT_TOKEN.finditer(line)
-                  if not depths[token.start()] and not is_expected_mention(line[:token.start()])]
-        if not tokens:
-            continue
-        first = tokens[0]
-        first_prefix = line[:first.start()]
-        candidates = [(clean_verdict_label(first_prefix), first)]
-        delimited = {match.start("outcome"): match for match in DELIMITED_VERDICT.finditer(line, first.end())}
-        for token in tokens[1:]:
-            later = delimited.get(token.start())
-            if later is None and ACTUAL_SUFFIX.search(line[:token.start()]):
-                later = token
-            if later is None:
+        depths, parenthetical_ends = parenthetical_positions(line)
+        trailing = trailing_parenthetical_verdict(line, parenthetical_ends)
+        tokens = []
+        for token in VERDICT_TOKEN.finditer(line):
+            if depths[token.start()]:
                 continue
-            note = line[later.end():].strip()
-            if (not note.rstrip(".。!！;；")
-                    or note.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；"))):
-                candidates.append((clean_verdict_label(line[:later.start()]), later))
+            before = line[:token.start()]
+            if is_expected_mention(before):
+                label, _ = plain_verdict_label(clean_verdict_label(before))
+                if label not in alias_index:
+                    continue
+            tokens.append(token)
+        if not tokens and trailing is None:
+            continue
+        first = tokens[0] if tokens else None
+        first_prefix = line[:first.start()] if first is not None else ""
+        candidates = []
+        if first is not None:
+            candidates.append((clean_verdict_label(first_prefix), first, disposition(first, line)))
+            delimited = {match.start("outcome"): match for match in DELIMITED_VERDICT.finditer(line, first.end())}
+            for token in tokens[1:]:
+                later = delimited.get(token.start())
+                if later is None and ACTUAL_SUFFIX.search(line[:token.start()]):
+                    later = token
+                if later is None:
+                    continue
+                note = line[later.end():].strip()
+                if (not note.rstrip(".。!！;；")
+                        or note.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；"))):
+                    candidates.append((clean_verdict_label(line[:later.start()]), later, disposition(later, line)))
+        if trailing is not None:
+            candidates.append((clean_verdict_label(trailing[1]), trailing[3], trailing[2]))
 
         first_is_delimited = re.search(r"(?:->|[—–:：=|→]|-\s)\s*$", first_prefix)
         registered = None
-        for raw_label, candidate in candidates:
-            label = criterion_label(raw_label)
-            prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
-            if prefix:
-                label = criterion_label(label[prefix.end():])
+        for raw_label, candidate, outcome in candidates:
+            label, prefix = plain_verdict_label(raw_label)
             matches = alias_index.get(label, set())
-            selection = (label, prefix, matches, candidate)
+            selection = (label, prefix, matches, outcome)
+            is_trailing = trailing is not None and candidate is trailing[3]
             if matches:
                 registered = selection
-            if candidate is first:
+            if candidate is first or first is None or (is_trailing and outcome not in POSITIVE_VERDICTS):
                 fallback = selection
             elif not first_is_delimited:
-                gap = line[first.end():candidate.start()].strip()
+                candidate_start = trailing[0] if is_trailing else candidate.start()
+                gap = line[first.end():candidate_start].strip()
                 unpunctuated_prose = not gap.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；", ".", "。"))
                 if unpunctuated_prose and (
-                    not gap or disposition(candidate, line) not in POSITIVE_VERDICTS
+                    not gap or outcome not in POSITIVE_VERDICTS
                     or re.fullmatch(r"(?:或|or|/)\s*(?:PASS|FAIL|USER_ACCEPTED|N/A)", gap, re.IGNORECASE)
                 ):
                     fallback = selection
-        label, prefix, matches, verdict = registered or fallback
-        outcome = disposition(verdict, line)
+        if (registered is not None and trailing is not None
+                and trailing[2] not in POSITIVE_VERDICTS and registered[3] in POSITIVE_VERDICTS):
+            registered = (*registered[:3], trailing[2])
+        label, prefix, matches, outcome = registered or fallback
         if len(matches) == 1:
             record_outcome(next(iter(matches)), outcome)
         elif matches:
