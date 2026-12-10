@@ -336,6 +336,10 @@ VERDICT = re.compile(
     r"^(?P<label>.*?)(?<!\w)(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
     re.IGNORECASE,
 )
+VERDICT_TOKEN = re.compile(
+    r"(?<!\w)(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
+    re.IGNORECASE,
+)
 WHOLE_ACCEPTANCE = re.compile(
     r"(?:验收(?:标准|條件|条件|项目|項目|项|項)?(?:已)?全部(?:通过|通過)"
     r"|驗收(?:標準|條件|項目|項)?(?:已)?全部(?:通过|通過)"
@@ -393,6 +397,23 @@ DELIMITED_VERDICT = re.compile(
     r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
     re.IGNORECASE,
 )
+EXPECTED_TAG = re.compile(
+    r"(?:^|[\s,，;；:：()（）—–\-])+(?:期望|预期|預期|expected)"
+    r"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值|result|status|outcome|output|value))?\s*$",
+    re.IGNORECASE,
+)
+ACTUAL_SUFFIX = re.compile(
+    r"(?:^|[\s,，;；:：—–\-])+(?:实际|實際|actual)"
+    r"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值|result|status|outcome|output|value))?"
+    r"\s*(?:->|[—–:：=|→]|-\s)?\s*$",
+    re.IGNORECASE,
+)
+EXPECTED_SUFFIX = re.compile(
+    r"(?:^|[\s,，;；:：—–\-])+(?:期望|预期|預期|expected)"
+    r"(?:\s*(?:结果|結果|状态|狀態|输出|輸出|值|result|status|outcome|output|value))?"
+    r"\s*(?:->|[—–:：=|→]|-\s|\s)+\s*(?:PASS|FAIL|USER_ACCEPTED|N/A)\s*$",
+    re.IGNORECASE,
+)
 FORMATTED_VERDICT = re.compile(
     r"^([`*_]+)\s*(PASS|FAIL|USER_ACCEPTED|N/A)\s*([`*_]+)", re.IGNORECASE,
 )
@@ -433,6 +454,17 @@ def parenthetical_positions(text):
     return depths, parenthetical_ends
 
 
+def is_expected_mention(text_before_outcome):
+    before = re.sub(r"(?:->|[—–:：=|→]|-\s|\s)+$", "", text_before_outcome)
+    return bool(EXPECTED_TAG.search(before))
+
+
+def clean_verdict_label(raw_label):
+    while suffix := ACTUAL_SUFFIX.search(raw_label) or EXPECTED_SUFFIX.search(raw_label):
+        raw_label = raw_label[:suffix.start()]
+    return raw_label
+
+
 def checked_verdict(title):
     punctuation = ".。!！;；"
     note_delimiters = ("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")
@@ -449,7 +481,8 @@ def checked_verdict(title):
                 trailing = (opening, title[:opening].strip(), disposition(verdict, clause))
 
     for verdict in reversed(list(CHECKBOX_VERDICT.finditer(title))):
-        if depths[verdict.start()]:
+        raw_label = title[:verdict.start()]
+        if depths[verdict.start()] or is_expected_mention(raw_label):
             continue
         if (trailing is not None and trailing[2] not in POSITIVE_VERDICTS
                 and disposition(verdict, title) in POSITIVE_VERDICTS):
@@ -465,11 +498,11 @@ def checked_verdict(title):
             parenthetical = (not trailing_note and closing is not None
                              and not title[closing:].strip().rstrip(punctuation).strip())
             punctuated = note.startswith((":", "：", "—", "–", ";", "；")) or remainder.startswith(" - ")
-            valid = parenthetical or punctuated or (terminal and outcome in {"FAIL", "N/A", "USER_ACCEPTED"})
+            valid = outcome in {"FAIL", "N/A", "USER_ACCEPTED"} and (parenthetical or punctuated or terminal)
         else:
             valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
         if valid:
-            return title[:verdict.start()].strip(), disposition(verdict, title)
+            return clean_verdict_label(raw_label).strip(), disposition(verdict, title)
     return trailing[1:] if trailing is not None else (title, "PASS")
 
 
@@ -627,9 +660,19 @@ def accepted(data, states):
             last_criterion = max(last_criterion, start + item_end)
 
     def record_table(rows):
+        pre_existing = set(slot_verdict)
         seen_in_table = set()
+        table_ambiguous = set()
         table_outcomes = {}
-        for start, explicit_id, aliases, outcome, labeled, has_results in sorted(rows, key=lambda row: row[1] is None):
+
+        def matching_aliases(aliases):
+            return set().union(*(alias_index.get(alias, ()) for alias in aliases))
+
+        def row_order(row):
+            idless = row[1] is None
+            return idless, idless and len(matching_aliases(row[2]) & pre_existing) > 1
+
+        for start, explicit_id, aliases, outcome, labeled, has_results in sorted(rows, key=row_order):
             if explicit_id is not None:
                 matches = id_index.get(explicit_id, set())
                 if not matches:
@@ -638,8 +681,9 @@ def accepted(data, states):
                 new_key = f"id:{explicit_id}"
                 can_create = labeled
             else:
-                raw_matches = set().union(*(alias_index.get(alias, ()) for alias in aliases))
-                matches = raw_matches - seen_in_table
+                raw_matches = matching_aliases(aliases)
+                pre_matches = raw_matches & pre_existing
+                matches = pre_matches if len(pre_matches) > 1 else raw_matches - seen_in_table
                 new_key = f"row:{start}"
                 can_create = (labeled or bool(raw_matches & seen_in_table)) and (bool(aliases) or outcome is not None)
             if has_results and outcome is None:
@@ -648,7 +692,7 @@ def accepted(data, states):
                 key = next(iter(matches))
             elif matches:
                 if outcome not in POSITIVE_VERDICTS and (outcome is not None or labeled):
-                    ambiguous_slots.update(matches)
+                    table_ambiguous.update(matches)
                 continue
             elif can_create:
                 key = new_key
@@ -663,8 +707,17 @@ def accepted(data, states):
             combined = next((result for result in ("FAIL", "UNJUSTIFIED_N/A", "PENDING") if result in outcomes),
                             outcomes[-1])
             record_outcome(key, combined)
+        ambiguous_slots.update(table_ambiguous)
 
     summary = None
+
+    def apply_positive_summary(outcome):
+        nonlocal summary
+        summary = outcome
+        for key in inline_by_start:
+            if slot_verdict[key] == "PENDING":
+                slot_verdict[key] = outcome
+
     comments = list(issue_comments(data))
     comment_tables = {}
     continuation_rows = set()
@@ -700,29 +753,34 @@ def accepted(data, states):
         line = raw_line.strip().strip(" >*_`")
         if positive_summary(line):
             if after_criteria:
-                summary = "PASS"
+                apply_positive_summary("PASS")
             continue
         if re.search(r"(?:验收|驗收).*(?:尚未|没有|沒有|未|不)\s*全部(?:通过|通過)"
                      r"|(?:not all acceptance|acceptance(?: criteria)?[^.]*\bnot\b)[^.]*\bpassed\b",
                      line, re.IGNORECASE):
             summary = "FAIL"
             continue
-        first = VERDICT.match(line)
-        if not first:
+        depths, _ = parenthetical_positions(line)
+        tokens = [token for token in VERDICT_TOKEN.finditer(line)
+                  if not depths[token.start()] and not is_expected_mention(line[:token.start()])]
+        if not tokens:
             continue
-        candidates = [(first["label"], first)]
-        later_verdicts = list(DELIMITED_VERDICT.finditer(line, first.end()))
-        if later_verdicts:
-            depths, _ = parenthetical_positions(line)
-            for later in later_verdicts:
-                if depths[later.start()]:
-                    continue
-                note = line[later.end():].strip()
-                if (not note.rstrip(".。!！;；")
-                        or note.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；"))):
-                    candidates.append((line[:later.start()], later))
+        first = tokens[0]
+        first_prefix = line[:first.start()]
+        candidates = [(clean_verdict_label(first_prefix), first)]
+        delimited = {match.start("outcome"): match for match in DELIMITED_VERDICT.finditer(line, first.end())}
+        for token in tokens[1:]:
+            later = delimited.get(token.start())
+            if later is None and ACTUAL_SUFFIX.search(line[:token.start()]):
+                later = token
+            if later is None:
+                continue
+            note = line[later.end():].strip()
+            if (not note.rstrip(".。!！;；")
+                    or note.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；"))):
+                candidates.append((clean_verdict_label(line[:later.start()]), later))
 
-        first_is_delimited = re.search(r"(?:->|[—–:：=|→]|-\s)\s*$", first["label"])
+        first_is_delimited = re.search(r"(?:->|[—–:：=|→]|-\s)\s*$", first_prefix)
         registered = None
         for raw_label, candidate in candidates:
             label = criterion_label(raw_label)
@@ -755,17 +813,14 @@ def accepted(data, states):
             register_slot(key, None, {label})
             record_outcome(key, outcome)
         elif prefix:
-            if after_criteria or outcome == "FAIL":
+            if after_criteria and outcome in {"PASS", "USER_ACCEPTED"}:
+                apply_positive_summary(outcome)
+            elif after_criteria or outcome == "FAIL":
                 summary = outcome
         elif outcome == "FAIL":
             return False
 
     invalid = {"FAIL", "UNJUSTIFIED_N/A", "PENDING"}
-    if summary in {"PASS", "USER_ACCEPTED"}:
-        # A valid whole-acceptance summary covers unresolved body declarations.
-        for key in inline_by_start:
-            if slot_verdict[key] == "PENDING":
-                slot_verdict[key] = summary
     if ambiguous_slots or summary in invalid or invalid.intersection(slot_verdict.values()):
         return False
     if summary in {"PASS", "USER_ACCEPTED"}:
