@@ -388,6 +388,11 @@ CHECKBOX_VERDICT = re.compile(
     r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?!\w)",
     re.IGNORECASE,
 )
+DELIMITED_VERDICT = re.compile(
+    r"(?:->|[—–:：=→]|\s+-\s+)\s*"
+    r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=$|[\s.|,，。:：()（）`—–\-])",
+    re.IGNORECASE,
+)
 FORMATTED_VERDICT = re.compile(
     r"^([`*_]+)\s*(PASS|FAIL|USER_ACCEPTED|N/A)\s*([`*_]+)", re.IGNORECASE,
 )
@@ -411,13 +416,11 @@ def push_acceptance_heading(headings, level, title):
     headings.append((level, acceptance_heading(title), bool(PRE_ACCEPTANCE_RE.search(title))))
 
 
-def checked_verdict(title):
-    punctuation = ".。!！;；"
-    note_delimiters = ("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")
+def parenthetical_positions(text):
     depths = []
     parenthetical_ends = {}
     depth = 0
-    for index, char in enumerate(title):
+    for index, char in enumerate(text):
         depths.append(depth)
         if char in "(（":
             if depth == 0:
@@ -427,23 +430,14 @@ def checked_verdict(title):
             depth -= 1
             if depth == 0:
                 parenthetical_ends[opening] = index + 1
-    for verdict in reversed(list(CHECKBOX_VERDICT.finditer(title))):
-        if depths[verdict.start()]:
-            continue
-        remainder = title[verdict.end():]
-        note = remainder.strip()
-        terminal = not note.rstrip(punctuation).strip()
-        outcome = verdict["outcome"].upper()
-        if verdict["separator"].isspace():
-            note_start = len(title) - len(remainder.lstrip())
-            closing = parenthetical_ends.get(note_start)
-            parenthetical = closing is not None and not title[closing:].strip().rstrip(punctuation).strip()
-            punctuated = note.startswith((":", "：", "—", "–", ";", "；")) or remainder.startswith(" - ")
-            valid = parenthetical or punctuated or (terminal and outcome in {"FAIL", "N/A"})
-        else:
-            valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
-        if valid:
-            return title[:verdict.start()].strip(), disposition(verdict, title)
+    return depths, parenthetical_ends
+
+
+def checked_verdict(title):
+    punctuation = ".。!！;；"
+    note_delimiters = ("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")
+    depths, parenthetical_ends = parenthetical_positions(title)
+    trailing = None
     end = len(title.rstrip().rstrip(punctuation).rstrip())
     for opening, closing in parenthetical_ends.items():
         if closing == end:
@@ -452,8 +446,31 @@ def checked_verdict(title):
                 r"(?:result|status|outcome|验收|驗收|结果|結果|状态|狀態|结论|結論)\s*[:：=]\s*"
                 r"(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?!\w)", clause, re.IGNORECASE,
             ):
-                return title[:opening].strip(), disposition(verdict, clause)
-    return title, "PASS"
+                trailing = (opening, title[:opening].strip(), disposition(verdict, clause))
+
+    for verdict in reversed(list(CHECKBOX_VERDICT.finditer(title))):
+        if depths[verdict.start()]:
+            continue
+        if (trailing is not None and trailing[2] not in POSITIVE_VERDICTS
+                and disposition(verdict, title) in POSITIVE_VERDICTS):
+            continue
+        remainder = title[verdict.end():]
+        note = remainder.strip()
+        note_start = len(title) - len(remainder.lstrip())
+        trailing_note = trailing is not None and note_start == trailing[0]
+        terminal = not note.rstrip(punctuation).strip()
+        outcome = verdict["outcome"].upper()
+        if verdict["separator"].isspace():
+            closing = parenthetical_ends.get(note_start)
+            parenthetical = (outcome in {"FAIL", "N/A"} and not trailing_note and closing is not None
+                             and not title[closing:].strip().rstrip(punctuation).strip())
+            punctuated = note.startswith((":", "：", "—", "–", ";", "；")) or remainder.startswith(" - ")
+            valid = parenthetical or punctuated or (terminal and outcome in {"FAIL", "N/A"})
+        else:
+            valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
+        if valid:
+            return title[:verdict.start()].strip(), disposition(verdict, title)
+    return trailing[1:] if trailing is not None else (title, "PASS")
 
 
 def table_disposition(cell, notes):
@@ -635,11 +652,10 @@ def accepted(data, states):
                 new_key = f"id:{explicit_id}"
                 can_create = labeled
             else:
-                matches = set().union(*(alias_index.get(alias, ()) for alias in aliases))
-                if labeled and matches <= seen_in_table:
-                    matches = set()
+                raw_matches = set().union(*(alias_index.get(alias, ()) for alias in aliases))
+                matches = raw_matches - seen_in_table
                 new_key = f"row:{start}"
-                can_create = labeled and (bool(aliases) or outcome is not None)
+                can_create = (labeled or bool(raw_matches & seen_in_table)) and (bool(aliases) or outcome is not None)
             if len(matches) == 1:
                 key = next(iter(matches))
             elif matches:
@@ -652,6 +668,11 @@ def accepted(data, states):
                 continue
             if explicit_id is not None or key not in slot_verdict:
                 register_slot(key, explicit_id, aliases)
+            if explicit_id is not None and key in seen_in_table:
+                if outcome is None:
+                    outcome = "PENDING"
+                elif outcome in POSITIVE_VERDICTS and slot_verdict[key] not in POSITIVE_VERDICTS:
+                    continue
             seen_in_table.add(key)
             record_outcome(key, outcome)
             continue
@@ -672,7 +693,18 @@ def accepted(data, states):
         verdict = VERDICT.match(line)
         if not verdict:
             continue
-        label = criterion_label(verdict["label"])
+        raw_label = verdict["label"]
+        later_verdicts = list(DELIMITED_VERDICT.finditer(line, verdict.end()))
+        if later_verdicts:
+            depths, _ = parenthetical_positions(line)
+            for later in reversed(later_verdicts):
+                if depths[later.start()]:
+                    continue
+                note = line[later.end():].strip()
+                if not note.rstrip(".。!！;；") or note.startswith(("(", "（", ":", "：", "-", "—", "–", ",", "，", ";", "；")):
+                    raw_label, verdict = line[:later.start()], later
+                    break
+        label = criterion_label(raw_label)
         outcome = disposition(verdict, line)
         prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
         if prefix:
