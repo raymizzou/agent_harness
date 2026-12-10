@@ -1526,6 +1526,27 @@ def test_checked_failure_with_explanation_is_retained_until_overridden(tickets, 
     assert not worktree.exists()
 
 
+@pytest.mark.parametrize("separator", ["：", " - ", " — ", "；"], ids=["colon", "dash", "em-dash", "semicolon"])
+def test_checked_failure_with_punctuated_note_is_retained_until_overridden(tickets, separator):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    issue = {
+        "number": 42, "state": "CLOSED",
+        "body": f"## 验收\n- [x] 部署检查 FAIL{separator}服务未启动",
+        "comments": [],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"] = [{"body": "验收 部署检查：PASS"}]
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
 @pytest.mark.parametrize("condition", ["dirty", "clean", "unverified-archive", "owner-not-enrolled"])
 def test_archived_child_follows_owning_worktree_decision(tickets, tmp_path, condition):
     repo, roots, args = tickets
@@ -1736,6 +1757,46 @@ def test_acceptance_conditions_heading_requires_all_checkboxes(tickets):
     assert not worktree.exists()
 
 
+def test_functional_acceptance_heading_requires_all_checkboxes(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    issue = {
+        "number": 42, "state": "CLOSED", "body": "## 功能验收\n- [x] A\n- [ ] B",
+        "comments": [{"body": "验收 A：PASS"}],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["body"] = "## 功能验收\n- [x] A\n- [x] B"
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+def test_pre_acceptance_section_skips_plain_verdicts_and_tables(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    preliminary = ("## 验收前 CI 检查\n验收 A：PASS\n\n"
+                   "| Criteria | Status |\n| --- | --- |\n| B | FAIL |")
+    issue = {
+        "number": 42, "state": "CLOSED", "body": "## 验收\n- A",
+        "comments": [{"body": preliminary}],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"] = [{"body": preliminary + "\n\n## 验收结果\n验收 A：PASS"}]
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
 @pytest.mark.parametrize("title_column", ["Name", "Criterion"])
 @pytest.mark.parametrize("result_a,result_b,unresolved", [
     ("FAIL", "PASS", "A"),
@@ -1790,3 +1851,44 @@ def test_ambiguous_failure_in_standalone_acceptance_table_stays_blocking(tickets
     write_json(fixture, issue)
     cli(*args, "--issue", 42, "--apply", "--no-writeback")
     assert not worktree.exists()
+
+
+def test_comment_table_with_different_id_cannot_override_declared_failure(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    header = "| ID | Name | Result |\n| --- | --- | --- |\n"
+    issue = {
+        "number": 42, "state": "CLOSED",
+        "body": "## 验收\n" + header + "| A | 启动检查 | FAIL |",
+        "comments": [{"body": header + "| B | 启动检查 | PASS |"}],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue["comments"].append({"body": header + "| A | 启动检查 | PASS |"})
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize("duplicate_name", [False, True], ids=["unique-name", "shared-name"])
+def test_name_only_acceptance_table_requires_unique_name_for_followup(tickets, duplicate_name):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    fixture = roots["fixtures"] / "42.json"
+    header = "| Name | Result |\n| --- | --- |\n"
+    first_table = "## 验收\n" + header + "| 启动检查 | FAIL |"
+    if duplicate_name:
+        first_table += "\n| 启动检查 | PASS |"
+    issue = {
+        "number": 42, "state": "CLOSED", "body": "Task description",
+        "comments": [{"body": first_table}, {"body": header + "| 启动检查 | PASS |"}],
+    }
+    write_json(fixture, issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.exists() == duplicate_name
+    if duplicate_name:
+        assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"

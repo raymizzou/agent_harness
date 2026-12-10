@@ -398,6 +398,13 @@ def acceptance_heading(value):
     return bool(not PRE_ACCEPTANCE_RE.search(label) and ACCEPTANCE_HEADING.fullmatch(label))
 
 
+def body_acceptance_heading(value):
+    label = criterion_label(value.rstrip("# "))
+    return not PRE_ACCEPTANCE_RE.search(label) and bool(
+        ACCEPTANCE_HEADING.fullmatch(label) or re.search(ACCEPTANCE_PREFIX, label, re.IGNORECASE)
+    )
+
+
 def push_acceptance_heading(headings, level, title):
     while headings and headings[-1][0] >= level:
         headings.pop()
@@ -414,7 +421,8 @@ def checked_verdict(title):
         outcome = verdict["outcome"].upper()
         if verdict["separator"].isspace():
             parenthetical = re.fullmatch(r"(?:\([^)]*\)|（[^）]*）)\s*[.。!！;；]*", note)
-            valid = parenthetical or (terminal and outcome in {"FAIL", "N/A"})
+            punctuated = note.startswith((":", "：", "—", "–", ";", "；")) or remainder.startswith(" - ")
+            valid = parenthetical or punctuated or (terminal and outcome in {"FAIL", "N/A"})
         else:
             valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
         if valid:
@@ -456,10 +464,10 @@ def acceptance_items(section, *, tables_only=False):
                     outcome = "UNCHECKED"
                 else:
                     title, outcome = checked_verdict(title)
-            aliases = {criterion_label(title)}
+            aliases = {criterion_label(title)} - {""}
             if bullet[1]:
                 aliases.add(bullet[1])
-            yield line.start(), line.end(), aliases - {""}, outcome, False, None, False
+            yield line.start(), line.end(), None, aliases, outcome, False, False
         elif index + 1 < len(lines):
             headers = [criterion_label(cell) for cell in table_cells(line[0])]
             separator = table_cells(lines[index + 1][0])
@@ -473,7 +481,8 @@ def acceptance_items(section, *, tables_only=False):
                     "name", "title", "criterion", "criteria", "acceptance", "acceptance criterion",
                     "名称", "名稱", "验收", "驗收", "验收项", "驗收項", "验收标准", "驗收標準",
                 }]
-                identifiers = id_columns + title_columns or [0]
+                if not id_columns and not title_columns:
+                    title_columns = [0]
                 result_columns = [i for i, header in enumerate(headers) if header in {
                     "result", "status", "outcome", "结果", "結果", "状态", "狀態", "结论", "結論",
                 }]
@@ -488,20 +497,37 @@ def acceptance_items(section, *, tables_only=False):
                 index += 2
                 while index < len(lines) and (cells := table_cells(lines[index][0])):
                     row = lines[index]
-                    aliases = {criterion_label(cells[i]) for i in identifiers if i < len(cells)}
+                    explicit_id = next((label for i in id_columns if i < len(cells)
+                                        and (label := criterion_label(cells[i]))), None)
+                    aliases = {criterion_label(cells[i]) for i in title_columns if i < len(cells)} - {""}
                     outcome = None
                     notes = [cells[i] for i in reason_columns if i < len(cells)]
                     for column in result_columns:
                         if column < len(cells) and (outcome := table_disposition(cells[column], notes)):
                             break
-                    primary = criterion_label(cells[identifiers[0]]) if identifiers[0] < len(cells) else None
                     labeled = not pre_acceptance and (
-                        labeled_table or any(ACCEPTANCE_ROW_LABEL.match(alias) for alias in aliases)
+                        labeled_table or any(ACCEPTANCE_ROW_LABEL.match(alias)
+                                             for alias in aliases | {explicit_id or ""})
                     )
-                    yield row.start(), row.end(), aliases - {""}, outcome, labeled, primary, pre_acceptance
+                    yield row.start(), row.end(), explicit_id, aliases, outcome, labeled, pre_acceptance
                     index += 1
                 continue
         index += 1
+
+
+def acceptance_lines(documents):
+    offset = 0
+    for document in documents:
+        headings = []
+        for raw_line in document.splitlines(keepends=True):
+            start = offset
+            offset += len(raw_line)
+            heading = re.match(r"^ {0,3}(#{1,6}) +(.+)$", raw_line.rstrip("\r\n"))
+            if heading:
+                push_acceptance_heading(headings, len(heading[1]), heading[2])
+            if not any(pre for _, _, pre in headings):
+                yield start, raw_line
+        offset += 1
 
 
 def accepted(data, states):
@@ -517,7 +543,7 @@ def accepted(data, states):
     body_scope = []
     for index, heading in enumerate(headings):
         push_acceptance_heading(body_scope, len(heading[1]), heading[2])
-        if not body_scope[-1][1] or any(pre for _, _, pre in body_scope):
+        if not body_acceptance_heading(heading[2]) or any(pre for _, _, pre in body_scope):
             continue
         end = next((other.start() for other in headings[index + 1:]
                     if len(other[1]) <= len(heading[1])), len(body))
@@ -529,26 +555,34 @@ def accepted(data, states):
             for line in re.finditer(r"(?m)^.+$", section):
                 if line[0].strip() and not positive_summary(line[0]):
                     last_criterion = max(last_criterion, start + line.end())
-        for item_start, item_end, aliases, outcome, _, _, _ in entries:
+        for item_start, item_end, explicit_id, aliases, outcome, _, _ in entries:
             if outcome == "UNCHECKED":
                 return False
-            declared[start + item_start] = (aliases, outcome)
+            declared[start + item_start] = (explicit_id, aliases, outcome)
             last_criterion = max(last_criterion, start + item_end)
 
-    slots = {}
-    for index, (aliases, _) in declared.items():
+    declared_id_slots = {}
+    declared_all_slots = {}
+    for index, (explicit_id, aliases, _) in declared.items():
+        if explicit_id is not None:
+            declared_id_slots.setdefault(explicit_id, set()).add(index)
+            declared_all_slots.setdefault(explicit_id, set()).add(index)
         for alias in aliases:
-            slots.setdefault(alias, set()).add(index)
+            declared_all_slots.setdefault(alias, set()).add(index)
 
     verdicts = {}
     extra_verdicts = {}
-    extra_slots = {}
+    extra_id_slots = {}
+    extra_all_slots = {}
     ambiguous_declared = set()
     ambiguous_extra = set()
 
-    def record_extra(key, aliases, outcome):
+    def record_extra(key, aliases, outcome, *, explicit_id=None):
+        if explicit_id is not None:
+            extra_id_slots.setdefault(explicit_id, set()).add(key)
+            extra_all_slots.setdefault(explicit_id, set()).add(key)
         for alias in aliases:
-            extra_slots.setdefault(alias, set()).add(key)
+            extra_all_slots.setdefault(alias, set()).add(key)
         if outcome is None:
             extra_verdicts.setdefault(key, "PENDING")
         else:
@@ -560,52 +594,61 @@ def accepted(data, states):
             verdicts[key] = outcome
             ambiguous_declared.discard(key)
 
-    def resolve_extra(aliases, outcome):
-        matches = set().union(*(extra_slots.get(alias, set()) for alias in aliases))
+    def resolve_extra(matches, aliases, outcome):
         if len(matches) == 1:
             record_extra(next(iter(matches)), aliases, outcome)
         elif matches and outcome not in POSITIVE_VERDICTS:
             ambiguous_extra.update(matches)
-        return bool(matches)
 
     summary = None
     comments = list(issue_comments(data))
     comment_rows = {}
-    ignored_rows = set()
-    if PRE_ACCEPTANCE_RE.search(body):
-        ignored_rows.update(start for start, _, _, _, _, _, pre in acceptance_items(body, tables_only=True) if pre)
     offset = len(body) + 1
     for comment in comments:
-        for start, _, aliases, outcome, labeled, primary, pre in acceptance_items(comment, tables_only=True):
-            if pre:
-                ignored_rows.add(offset + start)
-            else:
-                comment_rows[offset + start] = (aliases, outcome, labeled, primary)
+        next_row_start = None
+        for start, end, explicit_id, aliases, outcome, labeled, pre in acceptance_items(comment, tables_only=True):
+            if not pre:
+                comment_rows[offset + start] = (explicit_id, aliases, outcome, labeled, start != next_row_start)
+            next_row_start = end + 1
         offset += len(comment) + 1
 
-    offset = 0
-    for raw_line in "\n".join([body, *comments]).splitlines(keepends=True):
-        start = offset
-        offset += len(raw_line)
-        if start in ignored_rows:
-            continue
+    seen_slots_in_current_table = set()
+    for start, raw_line in acceptance_lines([body, *comments]):
         if start in comment_rows:
-            aliases, outcome, labeled, primary = comment_rows[start]
-            matches = set().union(*(slots.get(alias, set()) for alias in aliases))
+            explicit_id, aliases, outcome, labeled, starts_table = comment_rows[start]
+            if starts_table:
+                seen_slots_in_current_table.clear()
+            if explicit_id is not None:
+                matches = declared_id_slots.get(explicit_id, set())
+                if not matches:
+                    matches = {slot for slot in declared_all_slots.get(explicit_id, set())
+                               if declared[slot][0] is None}
+            else:
+                matches = set().union(*(declared_all_slots.get(alias, set()) for alias in aliases))
             if len(matches) == 1:
                 record_declared(next(iter(matches)), outcome)
             elif matches:
                 if outcome not in POSITIVE_VERDICTS:
                     ambiguous_declared.update(matches)
-            elif primary in extra_verdicts or (labeled and (aliases or outcome is not None)):
-                # An explicit primary identifier selects its own row. Shared titles
-                # still resolve only when a later verdict identifies a unique row.
-                record_extra(primary or start, aliases, outcome)
+            elif explicit_id is not None:
+                existing = extra_id_slots.get(explicit_id, set())
+                if existing:
+                    resolve_extra(existing, aliases, outcome)
+                elif labeled or (outcome is not None and outcome not in POSITIVE_VERDICTS):
+                    record_extra(f"id:{explicit_id}", aliases, outcome, explicit_id=explicit_id)
             else:
-                resolve_extra(aliases, outcome)
+                existing = set().union(*(extra_all_slots.get(alias, set()) for alias in aliases))
+                if existing - seen_slots_in_current_table:
+                    resolve_extra(existing, aliases, outcome)
+                    if len(existing) == 1:
+                        seen_slots_in_current_table.update(existing)
+                elif existing or (labeled and (aliases or outcome is not None)):
+                    key = f"row:{start}"
+                    record_extra(key, aliases, outcome)
+                    seen_slots_in_current_table.add(key)
             continue
         if start in declared:
-            _, inline = declared[start]
+            _, _, inline = declared[start]
             record_declared(start, inline)
             continue
         after_criteria = start >= last_criterion
@@ -627,15 +670,18 @@ def accepted(data, states):
         prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
         if prefix:
             label = criterion_label(label[prefix.end():])
-        matches = slots.get(label, set())
+        matches = declared_all_slots.get(label, set())
         if len(matches) == 1:
             record_declared(next(iter(matches)), outcome)
         elif matches:
             if outcome not in POSITIVE_VERDICTS:
                 ambiguous_declared.update(matches)
         elif prefix and label:
-            if not resolve_extra({label}, outcome):
-                record_extra(label, {label}, outcome)
+            existing = extra_all_slots.get(label, set())
+            if existing:
+                resolve_extra(existing, {label}, outcome)
+            else:
+                record_extra(f"label:{label}", {label}, outcome)
         elif prefix:
             if after_criteria or outcome == "FAIL":
                 summary = outcome
