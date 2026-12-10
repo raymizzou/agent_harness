@@ -398,8 +398,10 @@ DELIMITED_VERDICT = re.compile(
     re.IGNORECASE,
 )
 ENGLISH_EXPECTED = (
-    r"(?:^|[\s,，;；:：()（）—–\-])+expected\s+(?:result|status|outcome|output|value)"
-    r"|(?:^|[,，;；:：()（）—–\-])\s*expected"
+    r"(?:^|[,，;；:：()（）—–\-])\s*expected(?:\s+(?:result|status|outcome|output|value))?"
+    r"|(?<!\bas)(?<!\bis)(?<!\bwas)(?<!\bare)(?<!\bwere)(?<!\bbe)(?<!\bbeen)"
+    r"(?<!\bnot)(?<!\bthan)(?<!\blike)(?<!\bwhen)(?<!\bif)"
+    r"\s+expected(?:\s+(?:result|status|outcome|output|value))?"
 )
 EXPECTED_TAG = re.compile(
     r"(?:(?:^|[\s,，;；:：()（）—–\-])+(?:期望|预期|預期)"
@@ -458,11 +460,6 @@ def parenthetical_positions(text):
     return depths, parenthetical_ends
 
 
-def is_expected_mention(text_before_outcome):
-    before = re.sub(r"(?:->|[—–:：=|→]|-\s|\s)+$", "", text_before_outcome)
-    return bool(EXPECTED_TAG.search(before))
-
-
 def clean_verdict_label(raw_label):
     while suffix := ACTUAL_SUFFIX.search(raw_label) or EXPECTED_SUFFIX.search(raw_label):
         raw_label = raw_label[:suffix.start()]
@@ -475,6 +472,35 @@ def plain_verdict_label(raw_label):
     if prefix:
         label = criterion_label(label[prefix.end():])
     return label, prefix
+
+
+def filter_expected_verdicts(text, verdicts, depths, trailing, alias_index=None):
+    classified = []
+    has_explicit_actual = trailing is not None
+    seen_non_expected = False
+    for verdict in verdicts:
+        start = verdict.start("outcome")
+        if depths[start]:
+            continue
+        prefix = text[:start]
+        has_explicit_actual = has_explicit_actual or ACTUAL_SUFFIX.search(prefix) is not None
+        before = re.sub(r"(?:->|[—–:：=|→]|-\s|\s)+$", "", prefix)
+        expected = EXPECTED_TAG.search(before)
+        if expected and alias_index is not None:
+            label, _ = plain_verdict_label(clean_verdict_label(before))
+            if label in alias_index:
+                expected = None
+        if expected is None:
+            seen_non_expected = True
+            classified.append((verdict, False))
+            continue
+        if before[expected.start():].lstrip().startswith(tuple(",，;；:：()（）—–-")):
+            continue
+        name = before[:expected.start()]
+        label = criterion_label(name) if alias_index is None else plain_verdict_label(name)[0]
+        if label and not seen_non_expected:
+            classified.append((verdict, True))
+    return [verdict for verdict, soft_expected in classified if not soft_expected or not has_explicit_actual]
 
 
 def trailing_parenthetical_verdict(text, parenthetical_ends):
@@ -496,11 +522,10 @@ def checked_verdict(title):
     depths, parenthetical_ends = parenthetical_positions(title)
     trailing = trailing_parenthetical_verdict(title, parenthetical_ends)
     whitespace_pass = None
+    verdicts = filter_expected_verdicts(title, CHECKBOX_VERDICT.finditer(title), depths, trailing)
 
-    for verdict in reversed(list(CHECKBOX_VERDICT.finditer(title))):
+    for verdict in reversed(verdicts):
         raw_label = title[:verdict.start()]
-        if depths[verdict.start()] or is_expected_mention(raw_label):
-            continue
         if (trailing is not None and trailing[2] not in POSITIVE_VERDICTS
                 and disposition(verdict, title) in POSITIVE_VERDICTS):
             continue
@@ -523,9 +548,7 @@ def checked_verdict(title):
         else:
             valid = terminal or note.startswith(note_delimiters) or remainder[:1].isspace()
         if valid:
-            result = disposition(verdict, title)
-            if whitespace_pass is None or result not in POSITIVE_VERDICTS:
-                return clean_verdict_label(raw_label).strip(), result
+            return clean_verdict_label(raw_label).strip(), disposition(verdict, title)
     if whitespace_pass is not None:
         return whitespace_pass
     return trailing[1:3] if trailing is not None else (title, "PASS")
@@ -789,16 +812,7 @@ def accepted(data, states):
             continue
         depths, parenthetical_ends = parenthetical_positions(line)
         trailing = trailing_parenthetical_verdict(line, parenthetical_ends)
-        tokens = []
-        for token in VERDICT_TOKEN.finditer(line):
-            if depths[token.start()]:
-                continue
-            before = line[:token.start()]
-            if is_expected_mention(before):
-                label, _ = plain_verdict_label(clean_verdict_label(before))
-                if label not in alias_index:
-                    continue
-            tokens.append(token)
+        tokens = filter_expected_verdicts(line, VERDICT_TOKEN.finditer(line), depths, trailing, alias_index)
         if not tokens and trailing is None:
             continue
         first = tokens[0] if tokens else None
@@ -829,7 +843,7 @@ def accepted(data, states):
             is_trailing = trailing is not None and candidate is trailing[3]
             if matches:
                 registered = selection
-            if candidate is first or first is None or (is_trailing and outcome not in POSITIVE_VERDICTS):
+            if candidate is first or first is None:
                 fallback = selection
             elif not first_is_delimited:
                 candidate_start = trailing[0] if is_trailing else candidate.start()
@@ -840,10 +854,11 @@ def accepted(data, states):
                     or re.fullmatch(r"(?:或|or|/)\s*(?:PASS|FAIL|USER_ACCEPTED|N/A)", gap, re.IGNORECASE)
                 ):
                     fallback = selection
-        if (registered is not None and trailing is not None
-                and trailing[2] not in POSITIVE_VERDICTS and registered[3] in POSITIVE_VERDICTS):
-            registered = (*registered[:3], trailing[2])
-        label, prefix, matches, outcome = registered or fallback
+        selected = registered or fallback
+        if (trailing is not None and trailing[2] not in POSITIVE_VERDICTS
+                and selected[3] in POSITIVE_VERDICTS):
+            selected = (*selected[:3], trailing[2])
+        label, prefix, matches, outcome = selected
         if len(matches) == 1:
             record_outcome(next(iter(matches)), outcome)
         elif matches:
