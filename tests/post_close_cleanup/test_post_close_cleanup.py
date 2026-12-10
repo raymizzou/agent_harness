@@ -198,6 +198,23 @@ def executable(path, source):
 def test_ticket_writeback_replay_idempotency_partial_failure_and_reconcile(tickets, tmp_path):
     repo, roots, args = tickets
     wt = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    blocked = add_worktree(repo, roots["worktree"] / "issue42-blocked", "issue42-blocked")
+    marker = tmp_path / "removal-blocked"
+    marker.touch()
+    git_stub = executable(tmp_path / "bin/git", f"""
+from pathlib import Path
+import os
+import sys
+
+args = sys.argv[1:]
+if args[-3:] == ["worktree", "remove", {str(blocked)!r}] and Path({str(marker)!r}).exists():
+    sys.exit("temporary fixture failure")
+os.execv({shutil.which('git')!r}, ["git", *args])
+""")
+    env = {**os.environ, "PATH": str(git_stub.parent) + os.pathsep + os.environ["PATH"]}
+    fixture = roots["fixtures"] / "42.json"
+    index = args.index("--issue-fixtures")
+    del args[index:index + 2]
     parent = roots["evidence"] / "issue42-record"
     parent.mkdir()
     missing = parent / "stage-home"
@@ -217,7 +234,11 @@ store = Path({str(store)!r})
 comments = json.loads(store.read_text())
 with Path({str(tmp_path / 'calls')!r}).open("a") as log:
     log.write(json.dumps(args[:4]) + "\\n")
-if "--paginate" in args:
+if args[:2] == ["issue", "view"]:
+    issue = json.loads(Path({str(fixture)!r}).read_text())
+    issue["comments"] = comments
+    print(json.dumps(issue))
+elif "--paginate" in args:
     print(json.dumps(comments[:1]))
     print(json.dumps(comments[1:]))
 elif "--method" not in args:
@@ -234,20 +255,25 @@ else:
     store.write_text(json.dumps(comments))
     print(json.dumps(comment))
 """)
-    cli(*args, "--issue", 42, "--apply", "--gh-bin", gh, "--host-label", "test-host",
-        "--comment-footer", "Example attribution", code=1)
+    apply_args = ["--apply", "--gh-bin", gh, "--host-label", "test-host"]
+    cli(*args, *apply_args, "--issue", 42, "--comment-footer", "Example attribution", env=env, code=1)
     prior = ticket_ledger(roots)
     assert not wt.exists()
     assert prior["paths"][str(wt)]["status"] == "freed"
     assert prior["writeback_pending"] is True
+    assert blocked.is_dir() and prior["paths"][str(blocked)]["status"] == "failed"
     assert prior["paths"][str(missing)]["reason"] == "unknown_missing_without_freed_record"
     offline.unlink()
 
-    cli(*args, "--reconcile", "--apply", "--gh-bin", gh, "--host-label", "test-host",
-        "--comment-footer", "Example attribution")
+    cli(*args, *apply_args, "--reconcile", "--comment-footer", "Example attribution", env=env, code=1)
+    failed_comment, = json.loads(store.read_text())
+    assert str(blocked) in failed_comment["body"] and "temporary fixture failure" in failed_comment["body"]
+    marker.unlink()
+    cli(*args, *apply_args, "--reconcile", "--comment-footer", "Example attribution", env=env)
     report = ticket_ledger(roots)
     assert report["status"] == "completed"
     assert report["paths"][str(wt)]["status"] == "already_freed"
+    assert not blocked.exists() and report["paths"][str(blocked)]["status"] == "freed"
     assert report["writeback_comment_url"].endswith("#issuecomment-104")
     assert report["paths"][str(missing)]["status"] == "retained"
     comment, = json.loads(store.read_text())
@@ -267,7 +293,7 @@ else:
     assert json.loads(store.read_text()) == [updated]
     mutations = [call[2] for call in map(json.loads, (tmp_path / "calls").read_text().splitlines())
                  if "--method" in call]
-    assert mutations == ["POST", "POST", "PATCH"]
+    assert mutations == ["POST", "POST", "PATCH", "PATCH"]
 
 
 NOW = 1_800_000_000
@@ -484,7 +510,7 @@ def test_codex_sessions_apply_rechecks_activity_native_delete_failure_residue_cl
     home.mkdir()
     old = NOW - 25 * DAY
     residue = {}
-    for number in range(1, 5):
+    for number in range(1, 6):
         uuid = uid(number)
         paths = [
             home / f"sessions/2000/01/01/rollout-t-{uuid}.jsonl.zst",
@@ -497,7 +523,7 @@ def test_codex_sessions_apply_rechecks_activity_native_delete_failure_residue_cl
             path.write_bytes(b"fixture")
             os.utime(path, (old, old))
         residue[number] = paths
-    threads(home, [thread(i, rollout=Path(str(residue[i][0]).removesuffix(".zst"))) for i in range(1, 4)])
+    threads(home, [thread(i, rollout=Path(str(residue[i][0]).removesuffix(".zst"))) for i in (1, 2, 3, 5)])
     ledger = tmp_path / "ledger"
     calls = tmp_path / "native-calls"
     native = executable(tmp_path / "bin/codex", f"""
@@ -513,6 +539,8 @@ with Path({str(calls)!r}).open("a") as output:
     output.write(uuid + "\\n")
 if uuid == {uid(2)!r}:
     sys.exit(17)
+if uuid == {uid(5)!r}:
+    sys.exit(0)
 with sqlite3.connect(Path(os.environ["CODEX_HOME"]) / "state_5.sqlite") as db:
     db.execute("DELETE FROM threads WHERE id = ?", (uuid,))
 """)
@@ -525,7 +553,7 @@ with sqlite3.connect(Path(os.environ["CODEX_HOME"]) / "state_5.sqlite") as db:
 
     snapshot = tmp_path / "snapshot.json"
     preview = session_cli(home, *common, "--preview-out", snapshot)
-    assert set(preview["candidates"]) == {uid(1), uid(2), uid(3)}
+    assert set(preview["candidates"]) == {uid(1), uid(2), uid(3), uid(5)}
     assert json.loads(snapshot.read_text()) == preview
     auth = write_json(tmp_path / "auth.json", {
         "authorized": True, "authorization_id": "APPROVAL-23",
@@ -541,11 +569,12 @@ with sqlite3.connect(Path(os.environ["CODEX_HOME"]) / "state_5.sqlite") as db:
     assert result["results"][uid(2)]["reason"] == "native_delete_failed"
     assert result["results"][uid(2)]["exit_code"] == 17
     assert result["results"][uid(3)]["status"] == "deleted"
-    assert calls.read_text().splitlines() == [uid(2), uid(3)]
-    assert all(path.is_file() for i in (1, 2, 4) for path in residue[i])
+    assert result["results"][uid(5)]["reason"] == "native_delete_incomplete"
+    assert calls.read_text().splitlines() == [uid(2), uid(3), uid(5)]
+    assert all(path.is_file() for i in (1, 2, 4, 5) for path in residue[i])
     assert not any(path.exists() for path in residue[3])
     with sqlite3.connect(home / "state_5.sqlite") as db:
-        assert {row[0] for row in db.execute("SELECT id FROM threads")} == {uid(1), uid(2)}
+        assert {row[0] for row in db.execute("SELECT id FROM threads")} == {uid(1), uid(2), uid(5)}
     replay = session_cli(home, *common, "--apply", "--auth-record", auth,
                          "--from-preview", snapshot, code=1)
     assert replay["results"][uid(3)]["status"] == "already_absent"
@@ -564,37 +593,426 @@ with sqlite3.connect(Path(os.environ["CODEX_HOME"]) / "state_5.sqlite") as db:
     native_codex_smoke(tmp_path)
 
 
-def test_d5_public_repository_hygiene():
+def scan_d5_hygiene(paths, extra_forbidden=()):
     import re
 
-    forbidden_names = [
-        "open" + "_trader", "open" + "-trader", "open" + "trader",
-        "lp" + "-v2", "trend" + "_v3", "trend" + "-animals", "grok" + "-bot",
-    ]
-    forbidden_issue_numbers = [600 + 43, 500 + 7, 500 + 48]
-    forbidden_issues = re.compile(
-        r"(?i)(?<![a-z0-9])(?:#|tk|issue[-_]?)?(?:"
-        + "|".join(map(str, forbidden_issue_numbers)) + r")(?![a-z0-9])",
-    )
-    private_path = str(Path.home()) + "/"
+    local_paths = (str(Path.home()) + "/", "/" + "Users" + "/")
+    email = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@([\w.-]+\.[a-z]{2,})(?![\w.-])")
+    extras = {word.strip().casefold() for word in extra_forbidden if word.strip()}
+    for path, supplied in paths.items():
+        content = path.read_text() if supplied is None else supplied
+        assert not any(token in content for token in local_paths), f"Local path in {path}"
+        assert not any(token in content.casefold() for token in extras), f"Private token in {path}"
+        assert all(match[1].lower() == "example.invalid" for match in email.finditer(content)), (
+            f"Email address in {path}"
+        )
+        assert all(line == line.rstrip() for line in content.splitlines()), f"Trailing whitespace in {path}"
+
+
+def test_d5_public_repository_hygiene():
+    wordlist = os.environ.get("D5_FORBIDDEN_WORDS_FILE")
+    extras = Path(wordlist).expanduser().read_text().splitlines() if wordlist else ()
     skill = ROOT / "skills/post-close-cleanup"
     readme = ROOT / "README.md"
     diff = git(ROOT, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
                "--unified=0", "origin/main", "--", "README.md").splitlines()
     first_hunk = next((i for i, line in enumerate(diff) if line.startswith("@@ ")), len(diff))
     readme_additions = "\n".join(line[1:] for line in diff[first_hunk:] if line.startswith("+"))
-    paths = [readme, *skill.rglob("*"), *Path(__file__).parent.rglob("*")]
-    for path in sorted(set(paths)):
-        if not path.is_file() or path.suffix not in {".md", ".py", ".json", ".toml"}:
-            continue
-        content = readme_additions if path == readme else path.read_text()
-        assert private_path not in content, path.relative_to(ROOT)
-        assert not any(token in content.lower() for token in forbidden_names), path.relative_to(ROOT)
-        assert not forbidden_issues.search(content), path.relative_to(ROOT)
-        assert all(line == line.rstrip() for line in content.splitlines()), path.relative_to(ROOT)
+    paths = {path: None for folder in (skill, Path(__file__).parent) for path in folder.rglob("*")
+             if path.is_file() and path.suffix not in {".pyc", ".pyo"}}
+    paths[readme] = readme_additions
+    scan_d5_hygiene(paths, extras)
     assert (skill / "SKILL.md").is_file()
     assert (skill / "CHANGELOG.md").is_file()
     assert not list(skill.rglob("test_*.py"))
     assert os.access(SCRIPT, os.X_OK)
     assert "](skills/post-close-cleanup/SKILL.md)" in readme.read_text()
     git(ROOT, "diff", "--check")
+
+
+@pytest.mark.parametrize("criteria,comments", [
+    ("1. A\n2. B", ["验收 A：PASS"]),
+    ("- A\n- B", ["验收 A：PASS"]),
+    ("- A\n- B", ["验收尚未全部通过"]),
+    ("- A\n- B", ["验收未全部通过"]),
+    ("- A\n- B", ["Acceptance: not all acceptance passed"]),
+    ("- A\n- B", ["验收 A：PASS", "验收 B：FAIL", "验收全部通过"]),
+])
+def test_ticket_requires_complete_nonnegated_acceptance(tickets, criteria, comments):
+    repo, roots, args = tickets
+    source = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+
+    def issue(verdicts):
+        write_json(roots["fixtures"] / "42.json", {
+            "number": 42, "state": "CLOSED", "body": f"## Acceptance\n{criteria}",
+            "comments": [{"body": value} for value in verdicts],
+        })
+
+    issue(comments)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert source.is_dir()
+    assert ticket_ledger(roots)["reason"] == "acceptance_incomplete_or_premature_close"
+
+    issue(["验收 A：PASS", "验收 B：N/A"])
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not source.exists()
+
+
+def test_ticket_protects_paths_shared_with_another_ticket(tickets):
+    _, roots, args = tickets
+    parent = roots["evidence"] / "issue42-source"
+    shared = parent / "shared-build"
+    child = shared / "build"
+    exclusive = parent / "build"
+    other = roots["evidence"] / "issue43-task"
+    for path in (child, exclusive, other):
+        path.mkdir(parents=True)
+    (child / "source.txt").write_text("tracked source")
+    (exclusive / "source.txt").write_text("tracked source")
+    write_json(parent / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(parent), str(shared), str(child)],
+    })
+    write_json(other / "STATE.json", {
+        "issue_number": 43, "issue_state": "OPEN", "registered_paths": [str(shared)],
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    paths = ticket_ledger(roots)["paths"]
+    assert paths[str(parent)]["reason"] == "contains_retained_children"
+    assert paths[str(shared)]["reason"] == paths[str(child)]["reason"] == "different_issue"
+    assert child.is_dir() and not exclusive.exists()
+
+
+@pytest.mark.parametrize("protection", ["archive_recovery_unverified", "pending_followup"])
+def test_ticket_propagates_subtree_protection_to_registered_children(tickets, protection):
+    _, roots, args = tickets
+    parent = roots["evidence"] / "issue42-task"
+    stage = parent / "stage-home"
+    child = stage / "build"
+    sibling = parent / "dist"
+    child.mkdir(parents=True)
+    sibling.mkdir()
+    (child / "source.txt").write_text("tracked source")
+    (sibling / "source.txt").write_text("tracked source")
+    record = {"issue_number": 42, "registered_paths": [str(stage), str(child)]}
+    if protection == "pending_followup":
+        write_json(stage / "STATE.json", {"issue_number": 42, "pending_followup": True})
+    else:
+        record["requires_archive"] = {str(stage): str(parent / "absent.tar.zst")}
+    write_json(parent / "STATE.json", record)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    paths = ticket_ledger(roots)["paths"]
+    assert paths[str(stage)]["reason"] == paths[str(child)]["reason"] == protection
+    assert child.is_dir() and not sibling.exists()
+
+
+def test_ticket_requires_provenance_for_ordinary_artifacts(tickets):
+    _, roots, args = tickets
+    parent = roots["evidence"] / "issue42-task"
+    names = ("test-run-1", "stage-home", "build", "dist", "accept-01", "rerun-01")
+    for name in names:
+        directory = parent / name
+        directory.mkdir(parents=True)
+        (directory / "observation.json").write_text(f"unique result from {name}")
+    matches_git = parent / "accept-02"
+    declared = parent / "test-run-2"
+    mirrored = parent / "rerun-02"
+    for path in (matches_git, declared, mirrored):
+        path.mkdir()
+    (matches_git / "source.txt").write_text("tracked source")
+    (declared / "synthetic-output.json").write_text("explicitly disposable")
+    (mirrored / "observation.json").write_text("replicated result")
+    backup = parent / "retained-copy.json"
+    backup.write_text("replicated result")
+    write_json(parent / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(parent)],
+        "disposable_paths": [str(declared)],
+        "evidence_paths": [str(backup)],
+    })
+
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    paths = ticket_ledger(roots)["paths"]
+    for name in names:
+        output = parent / name / "observation.json"
+        assert output.is_file()
+        assert paths[str(output)]["reason"] == "sole_or_unverified_evidence"
+    assert not any(path.exists() for path in (matches_git, declared, mirrored))
+    assert backup.read_text() == "replicated result"
+
+
+@pytest.mark.parametrize("condition", ["missing", "bad-checksum", "corrupt-archive", "verified"])
+def test_ticket_verifies_archive_before_releasing_staged_output(tickets, tmp_path, condition):
+    import tarfile
+
+    _, roots, args = tickets
+    parent = roots["evidence"] / "issue42-task"
+    stage = parent / "stage-home"
+    stage.mkdir(parents=True)
+    payload = stage / "observation.json"
+    payload.write_text("unique archived result")
+    archive = parent / "observations.tar.zst"
+    checksum = Path(f"{archive}.sha256")
+    if condition in {"bad-checksum", "verified"}:
+        zstd = shutil.which("zstd")
+        if zstd is None:
+            pytest.skip("zstd is required to produce the compressed archive fixture")
+        raw = tmp_path / "observations.tar"
+        with tarfile.open(raw, "w") as output:
+            output.add(payload, arcname=payload.name)
+        subprocess.run([zstd, "-q", "-o", archive, raw], check=True)
+    elif condition == "corrupt-archive":
+        archive.write_bytes(b"this is neither a tar archive nor a compressed frame")
+    if archive.exists():
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        checksum.write_text(("0" * 64 if condition == "bad-checksum" else digest) + "\n")
+    write_json(parent / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(stage)],
+        "requires_archive": {str(stage): str(archive)},
+    })
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    status = ticket_ledger(roots)["paths"][str(stage)]
+    if condition == "verified":
+        assert status["status"] == "freed" and not stage.exists()
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == checksum.read_text().strip()
+    else:
+        assert status["reason"] == "archive_recovery_unverified"
+        assert payload.read_text() == "unique archived result"
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+def test_ticket_preserves_launchagent_paths_embedded_in_shell_commands(tickets, quoted):
+    import shlex
+
+    _, roots, args = tickets
+    target = roots["evidence"] / "issue42-task" / ("build two" if quoted else "build")
+    target.mkdir(parents=True)
+    script = target / "run.sh"
+    (target / "source.txt").write_text("tracked source")
+    write_json(target.parent / "STATE.json", {
+        "issue_number": 42, "registered_paths": [str(target)], "disposable_paths": [str(target)],
+    })
+    command = f"exec {shlex.quote(str(script)) if quoted else script} --flag"
+    (roots["launchd"] / "service.plist").write_bytes(
+        plistlib.dumps({"ProgramArguments": ["/bin/sh", "-c", command]}),
+    )
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert ticket_ledger(roots)["paths"][str(target)]["reason"] == "active_or_service_referenced"
+    assert target.is_dir()
+
+
+def test_ticket_does_not_treat_versioned_source_directories_as_issues(tickets):
+    repo, roots, args = tickets
+    version = repo / "api/v2"
+    version.mkdir(parents=True)
+    (version / "service.py").write_text("# tracked")
+    git(repo, "add", "api")
+    git(repo, "commit", "-m", "Add versioned source")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    preview = json.loads(cli(*args, "--reconcile", "--no-writeback"))
+    assert [ticket["issue"] for ticket in preview["tickets"]] == [42]
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+    assert json.loads(cli(*args, "--reconcile", "--no-writeback"))["tickets"] == []
+
+
+def test_ticket_requires_remote_ref_evidence_for_worktree_removal(tickets):
+    repo, roots, args = tickets
+    git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+    assert ticket_ledger(roots)["paths"][str(worktree)]["reason"] == "unmerged_unique_commits"
+
+
+def test_ticket_unlinks_ignored_cache_symlinks_without_following_them(tickets, tmp_path):
+    repo, roots, args = tickets
+    target = tmp_path / "fixture-interpreter"
+    target.write_bytes(b"outside interpreter")
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    cache = worktree / ".venv" / "bin"
+    cache.mkdir(parents=True)
+    (cache / "python").symlink_to(target)
+    unsafe = add_worktree(repo, roots["worktree"] / "issue42-linked", "issue42-linked")
+    (unsafe / ".venv").symlink_to(tmp_path, target_is_directory=True)
+    protected = add_worktree(repo, roots["worktree"] / "issue42-data", "issue42-data")
+    (protected / ".venv").mkdir()
+    (protected / ".venv" / ".env").write_text("synthetic fixture")
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+    assert target.read_bytes() == b"outside interpreter"
+    assert (unsafe / ".venv").is_symlink() and (protected / ".venv" / ".env").is_file()
+
+
+def test_ticket_preserves_missing_worktree_registration_for_other_ticket(tickets, tmp_path):
+    repo, roots, args = tickets
+    git(repo, "config", "gc.worktreePruneExpire", "now")
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    other = add_worktree(repo, roots["worktree"] / "issue43-source", "issue43-source")
+    other.rename(tmp_path / "parked-checkout")
+    assert f"worktree {other}" in git(repo, "worktree", "list", "--porcelain")
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()
+    assert f"worktree {other}" in git(repo, "worktree", "list", "--porcelain")
+
+
+def test_ticket_replays_removed_git_only_worktree_outside_candidate_roots(tickets, tmp_path):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, tmp_path / "elsewhere", "issue42-source")
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists() and ticket_ledger(roots)["paths"][str(worktree)]["status"] == "freed"
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert ticket_ledger(roots)["paths"][str(worktree)]["status"] == "already_freed"
+
+
+def test_ticket_preserves_original_if_clone_metadata_differs(tickets, tmp_path):
+    if sys.platform != "darwin":
+        pytest.skip("APFS clone fixture")
+    _, roots, args = tickets
+    evidence = roots["evidence"] / "issue42-task"
+    evidence.mkdir()
+    mount = subprocess.check_output(["df", "-P", evidence], text=True).splitlines()[-1].split(maxsplit=5)[-1]
+    info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", mount]))
+    if info.get("FilesystemType") != "apfs":
+        pytest.skip("APFS clone fixture")
+    canonical, duplicate = (evidence / name for name in ("copy-a.bin", "copy-b.bin"))
+    content = b"x" * (128 * 1024)
+    for path in (canonical, duplicate):
+        path.write_bytes(content)
+    inode = duplicate.stat().st_ino
+    trace = tmp_path / "clone-attempted"
+    clone = executable(tmp_path / "bin/cp", f"""
+from pathlib import Path
+import subprocess
+import sys
+
+subprocess.run([{shutil.which('cp')!r}, *sys.argv[1:]], check=True)
+subprocess.run([{shutil.which('xattr')!r}, "-w", "com.example.synthetic", "changed", sys.argv[-1]], check=True)
+Path({str(trace)!r}).touch()
+""")
+    env = {**os.environ, "PATH": str(clone.parent) + os.pathsep + os.environ["PATH"]}
+    cli(*args, "--issue", 42, "--apply", "--no-writeback", env=env)
+    assert trace.exists()
+    assert duplicate.stat().st_ino == inode and duplicate.read_bytes() == content
+    assert ticket_ledger(roots)["deduped_logical_bytes"] == 0
+
+
+def test_codex_handoff_scan_skips_nested_worktrees_but_checks_task_metadata(tmp_path):
+    home = tmp_path / "codex"
+    home.mkdir()
+    threads(home, [thread(1), thread(2)])
+    task_root = tmp_path / "tasks"
+    task = task_root / "current"
+    skills = task / "worktree/.claude/skills"
+    skills.mkdir(parents=True)
+    (task / "worktree/.git").write_text("gitdir: external fixture")
+    skill_dir = task / "worktree/.agents/skills/post-close-cleanup"
+    skill_dir.mkdir(parents=True)
+    (skills / "post-close-cleanup").symlink_to(skill_dir, target_is_directory=True)
+    (task / "HANDOVER.md").write_text(f"Resume {uid(1)}")
+    result = session_cli(home, "--handoff-root", task_root)
+    assert set(result["candidates"]) == {uid(2)}
+    assert "handoff_referenced" in result["retained"][uid(1)]["reasons"]
+
+    handoff_dir = task / "handoffs"
+    handoff_dir.mkdir()
+    (handoff_dir / "linked.md").symlink_to(task / "HANDOVER.md")
+    result = session_cli(home, "--handoff-root", task_root)
+    assert not result["candidates"]
+    assert "unverifiable_handoff_reference" in result["retained"][uid(2)]["reasons"]
+
+
+def test_codex_apply_retries_only_confirmed_native_delete_residue(tmp_path):
+    if os.getuid() == 0:
+        pytest.skip("read-only directory fixture requires a non-root user")
+    home = tmp_path / "codex"
+    stage = home / "sessions/2020/01/01"
+    stage.mkdir(parents=True)
+    residue = stage / f"rollout-t-{uid(1)}.jsonl.zst"
+    orphan = stage / f"rollout-t-{uid(2)}.jsonl.zst"
+    for path in (residue, orphan):
+        path.write_bytes(b"fixture")
+        old = NOW - 25 * DAY
+        os.utime(path, (old, old))
+    threads(home, [thread(1, rollout=Path(str(residue).removesuffix(".zst")))])
+    calls = tmp_path / "native-calls"
+    native = executable(tmp_path / "bin/codex", f"""
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+assert sys.argv[1:4] == ["--no-daemon", "delete", "--force"]
+with Path({str(calls)!r}).open("a") as log:
+    log.write(sys.argv[4] + "\\n")
+with sqlite3.connect(Path(os.environ["CODEX_HOME"]) / "state_5.sqlite") as db:
+    db.execute("DELETE FROM threads WHERE id = ?", (sys.argv[4],))
+""")
+    args = ["--codex-bin", native, "--ledger-dir", tmp_path / "ledger", "--apply"]
+    stage.chmod(0o500)
+    try:
+        first = session_cli(home, *args, code=1)
+        assert first["status"] == "partial"
+        assert first["results"][uid(1)]["status"] == "deleted"
+        assert [item["path"] for item in first["results"][uid(1)]["retained_residue"]] == [str(residue)]
+        assert residue.exists() and orphan.exists()
+    finally:
+        stage.chmod(0o700)
+
+    second = session_cli(home, *args)
+    assert second["status"] == "completed"
+    assert second["results"][uid(1)]["status"] == "deleted"
+    assert str(residue) in second["results"][uid(1)]["removed_residue"]
+    assert not second["results"][uid(1)]["retained_residue"]
+    assert not residue.exists() and orphan.exists()
+    assert calls.read_text().splitlines() == [uid(1)]
+
+
+def test_d5_hygiene_rejects_synthetic_private_values(tmp_path):
+    fixture = tmp_path / "public-source.txt"
+    extras = ("synthetic_private_repo", "TK-999")
+    email = "synthetic" + chr(64) + "example.test"
+    for value in (*extras, str(Path.home()) + "/synthetic", "/" + "Users" + "/example/data", email):
+        fixture.write_text(value)
+        with pytest.raises(AssertionError, match=fixture.name):
+            scan_d5_hygiene({fixture: None}, extras)
+    fixture.write_text("public API contact example@example.invalid")
+    scan_d5_hygiene({fixture: None}, extras)
+
+
+def test_codex_sessions_protects_corrupt_activity_from_each_source(tmp_path):
+    home = tmp_path / "codex"
+    home.mkdir()
+    threads(home, [thread(i, NOW - 30 * DAY) for i in range(1, 6)])
+    with sqlite3.connect(home / "state_5.sqlite") as db:
+        db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", ("corrupt", uid(1)))
+        db.execute("UPDATE threads SET recency_at_ms = ? WHERE id = ?", (-1000, uid(4)))
+        db.execute("UPDATE threads SET updated_at = 0 WHERE id = ?", (uid(5),))
+    sql(home / "thread_history_1.sqlite",
+        "CREATE TABLE thread_turns(thread_id TEXT, started_at INTEGER, completed_at INTEGER)",
+        [("INSERT INTO thread_turns VALUES (?, ?, ?)", (uid(2), "NaN", NOW - 25 * DAY))])
+    write_json(home / ".codex-global-state.json", {
+        "thread-user-activity-times-v1": {uid(3): "Infinity"},
+    })
+    result = session_cli(home)
+    assert set(result["candidates"]) == {uid(5)}
+    for number in (1, 2, 3, 4):
+        assert "unverifiable_last_activity" in result["retained"][uid(number)]["reasons"]
+
+
+def test_ticket_whole_acceptance_summary_must_follow_declared_criteria(tickets):
+    repo, roots, args = tickets
+    worktree = add_worktree(repo, roots["worktree"] / "issue42-source", "issue42-source")
+    criteria = "## Acceptance\n1. A\n2. B"
+    issue = {
+        "number": 42, "state": "CLOSED",
+        "body": f"验收全部通过\n\n{criteria}",
+        "comments": [],
+    }
+    write_json(roots["fixtures"] / "42.json", issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert worktree.is_dir()
+
+    issue["comments"] = [{"body": "All acceptance criteria passed."}]
+    write_json(roots["fixtures"] / "42.json", issue)
+    cli(*args, "--issue", 42, "--apply", "--no-writeback")
+    assert not worktree.exists()

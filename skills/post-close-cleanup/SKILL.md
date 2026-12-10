@@ -23,7 +23,7 @@ python3 "$cleanup" ticket --repo acme/widget --repo-root "$project" \
 
 - `--issue`、两个候选根目录选项、`--protected-path`、`--protected-glob` 和 `--launchd-dir` 可重复。省略仓库参数时从当前 Git 检出和 GitHub origin 推断。macOS 默认读取用户的 `~/Library/LaunchAgents`。
 - 必须读回 GitHub 的 `CLOSED`，并找到可核实的验收记录。可采信带负责人或证据引用的 `STATE.json` 结论、验收区所有已勾选的条目、明确的逐项验收结论。保留验收不全的路径。
-- 路径可由工单命名、Git worktree 清单和任务记录匹配。应为状态文件提供明确的 `issue_number` 和绝对 `registered_paths`。保留仍在用、含未提交或未发布内容、有数据库或唯一证据的目录。共享父目录保留时，仍可清理经独立核实的闲置子副本。Git worktree 通过 Git 移除，分支保留。
+- 路径可由工单命名、Git worktree 清单和任务记录匹配。应为状态文件提供明确的 `issue_number` 和绝对 `registered_paths`。保留仍在用、含未提交或未发布内容、有数据库或唯一证据的目录。共享父目录保留时，仍可清理经独立核实的闲置子副本。普通构建产物须有可核实的归档、Git 原件、保留副本，或登记在 `STATE.json` 的绝对 `disposable_paths` 中。Git 只移除目标 worktree，保留分支和其他注册项。
 - 固定路径 HTML、任务记录、数据库及归档受保护。若原路径带 `requires_archive`，用任务记录或 `--archive-manifest` 提供绝对原路径到归档文件的映射。恢复检查读取同名 `.sha256`，验证非空归档、校验和及归档可读性。有条件时使用 `tar` 和 `zstd`。
 - macOS/APFS 可对保留目录中相同且空闲的文件原地克隆去重。最小文件大小由 `--dedupe-min-bytes` 指定，默认 65536，设为 0 可关闭。账本分别报告删除与克隆涉及的逻辑字节，以及文件系统实测增量。
 - 默认账本位于 `$XDG_STATE_HOME/post-close-cleanup/tickets/<owner>__<repo>`，未设置环境变量时使用 `~/.local/state`。账本必须位于候选目录和检出之外。曾确认释放的路径在重跑时报告 `already_freed`，缺失但无释放记录的路径报告 `unknown_missing_without_freed_record`。
@@ -40,7 +40,7 @@ python3 "$cleanup" codex-sessions --handoff-root "$evidence" \
 
 - `--codex-home` 默认为 `$CODEX_HOME` 或 `~/.codex`。可重复提供 `--handoff-root`。`--inactive-days`、`--now-epoch` 和 `--codex-bin` 支持不同保留期和隔离验证。默认账本在状态目录下的 `post-close-cleanup/codex-sessions`。
 - 实际删除用 `--apply`，可用 `--from-preview` 限定已审核的快照。`--require-auth --auth-record "$auth_record"` 要求已有一份 JSON 授权记录，含 `authorized: true`、`authorization_id`、`authorized_by`、`authorized_at`。`--requirement-id` 只记录需求登记号，另存于账本。
-- 逐个 UUID 重新校验活动和保护状态，再调用 Codex 原生删除。仅在命令成功且线程行已消失后检查同 UUID 的空闲残留文件，包括压缩 rollout。报告保留理由、删除结果和授权信息，写入 `run-*.json` 与 `latest.json`。
+- 逐个 UUID 重新校验活动和保护状态，再调用 Codex 原生删除。仅在命令成功且线程行已消失后检查同 UUID 的空闲残留文件，包括压缩 rollout。确认删除后若有残留暂不能清理，后续执行会按账本重试这些残留。报告保留理由、删除结果和授权信息，写入 `run-*.json` 与 `latest.json`。
 
 ### 每日 launchd
 

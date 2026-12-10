@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -144,14 +145,15 @@ def state_home():
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 
 
-def ticket_numbers(name):
-    return {
-        int(match[1] or match[2])
-        for match in re.finditer(
-            r"(?:(?<![A-Za-z0-9])issue[-_]?|#)([1-9]\d*)(?!\d)|(?:^|/)[A-Za-z]+([1-9]\d*)(?=[-_./]|$)",
-            name, re.IGNORECASE,
-        )
-    }
+def ticket_numbers(name, *, shorthand=False):
+    numbers = {int(match[1]) for match in re.finditer(
+        r"(?:(?<![A-Za-z0-9])issue[-_]?|#)([1-9]\d*)(?!\d)", name, re.IGNORECASE,
+    )}
+    if shorthand:
+        numbers.update(int(match[1]) for match in re.finditer(
+            r"(?:^|/)[A-Za-z]+([1-9]\d*)(?=[-_./]|$)", name,
+        ))
+    return numbers
 
 
 def walk(root):
@@ -159,7 +161,7 @@ def walk(root):
     while stack:
         path = stack.pop()
         yield path
-        if path.is_dir() and not path.is_symlink() and path.name != ".git":
+        if not path.is_symlink() and path.is_dir() and path.name != ".git":
             stack.extend(reversed(sorted(path.iterdir())))
 
 
@@ -204,6 +206,18 @@ def references(text):
         yield normalized(match[1].rstrip(".:"))
 
 
+def launchd_paths(value):
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        tokens = value.split()
+    for token in [value, *tokens]:
+        if Path(token).expanduser().is_absolute():
+            yield normalized(token)
+        for match in re.finditer(r"(?:^|[:=])(/[^:]+)", token):
+            yield normalized(match[1])
+
+
 def active_references(args):
     for directory in args.launchd_dir:
         for path in sorted(normalized(directory).glob("*.plist")):
@@ -215,11 +229,7 @@ def active_references(args):
                         "StandardOutPath", "StandardErrorPath", "EnvironmentVariables"):
                 for value in items(data.get(key)):
                     if isinstance(value, str):
-                        value = value.split("=", 1)[-1] if "=" in value and not value.startswith("/") else value
-                        if Path(value).expanduser().is_absolute():
-                            yield normalized(value)
-                        for match in re.findall(r"(?:^|[:=])(/[^:]+)", value):
-                            yield normalized(match)
+                        yield from launchd_paths(value)
     hc = shutil.which("hc")
     if hc:
         for record in objects(json.loads(checked(hc, "ls", "--json"))):
@@ -253,6 +263,7 @@ def issue_data(args, repo, issue):
 def issue_text(data):
     return "\n".join([data.get("body") or "", *(
         comment.get("body") or "" for comment in (data.get("comments") or [])
+        if not (comment.get("body") or "").lstrip().startswith("<!-- post-close-cleanup:host=")
     )])
 
 
@@ -312,6 +323,25 @@ def issue_writeback(args, report, old):
     return readback["html_url"]
 
 
+ACCEPTANCE_PREFIX = r"(?:acceptance(?: criteria)?|criterion|验收|驗收)"
+VERDICT = re.compile(
+    r"^(?P<label>.*?)(?<!\w)(?P<outcome>PASS|FAIL|USER_ACCEPTED|N/A)(?=\s|$|[.|,，。])",
+    re.IGNORECASE,
+)
+WHOLE_ACCEPTANCE = re.compile(
+    r"(?:验收(?:标准|條件|条件|项目|項目|项|項)?(?:已)?全部(?:通过|通過)"
+    r"|驗收(?:標準|條件|項目|項)?(?:已)?全部(?:通过|通過)"
+    r"|all acceptance(?: criteria)? (?:have )?passed"
+    r"|acceptance(?: criteria)? (?:have )?all passed)",
+    re.IGNORECASE,
+)
+
+
+def criterion_label(value):
+    value = re.sub(r"^(?:[-+*] |[0-9]+[.)] )", "", value.strip())
+    return " ".join(value.strip(" \t*_:：=`|.。").casefold().split())
+
+
 def accepted(data, states):
     if any(state.get("acceptance_status") in {"complete", "accepted", "user_accepted", "abandoned"}
            and any(state.get(key) for key in ("acceptance_reference", "acceptance_ref", "acceptance_owner", "owner"))
@@ -321,29 +351,66 @@ def accepted(data, states):
     headings = list(re.finditer(r"(?m)^ *(#{1,6}) +(.+)$", body))
     sections = []
     for index, heading in enumerate(headings):
-        if re.search(r"acceptance|验收|驗收", heading[2], re.IGNORECASE):
+        if re.search(ACCEPTANCE_PREFIX, heading[2], re.IGNORECASE):
             end = next((other.start() for other in headings[index + 1:]
                         if len(other[1]) <= len(heading[1])), len(body))
-            sections.append(body[heading.end():end])
-    checkboxes = re.findall(r"(?mi)^\s*[-*+] \[([x ])\]", "\n".join(sections))
-    if " " in checkboxes:
-        return False
+            sections.append((heading.end(), body[heading.end():end]))
+    declared = []
+    checked = False
+    last_criterion = 0
+    for start, section in sections:
+        for item in re.finditer(r"(?m)^ *(?:[-*+] |([0-9]+)[.)] )(.+)$", section):
+            last_criterion = max(last_criterion, start + item.end())
+            value = item[2].strip()
+            if value.startswith("[ ]"):
+                return False
+            if value.lower().startswith("[x]"):
+                checked = True
+                continue
+            aliases = {criterion_label(value)}
+            if item[1]:
+                aliases.add(item[1])
+            declared.append(aliases)
+
     verdicts = {}
-    summary = False
-    for line in issue_text(data).splitlines():
-        verdict = re.search(r"(.*?)(?<!\w)(PASS|FAIL|USER_ACCEPTED)\b", line)
-        if not verdict:
-            if re.search(r"(?:验收|驗收).*(?:全部通过|全部通過)", line):
-                summary = True
+    summary = None
+    offset = 0
+    for raw_line in issue_text(data).splitlines(keepends=True):
+        after_criteria = offset >= last_criterion
+        offset += len(raw_line)
+        line = raw_line.strip().strip(" >*_`")
+        summary_text = re.sub(rf"^{ACCEPTANCE_PREFIX}\s*[:：]\s*", "", line, flags=re.IGNORECASE)
+        if WHOLE_ACCEPTANCE.fullmatch(summary_text.rstrip(".。!！")):
+            if after_criteria:
+                summary = "PASS"
             continue
-        label, outcome = verdict.groups()
-        label = re.sub(r"^[> *-]+|[\s:=：|*\x60]+$", "", label).strip().casefold()
-        if re.search(r"验收|驗收|acceptance|criterion", label):
+        if re.search(r"(?:验收|驗收).*(?:尚未|没有|沒有|未|不)\s*全部(?:通过|通過)"
+                     r"|(?:not all acceptance|acceptance(?: criteria)?[^.]*\bnot\b)[^.]*\bpassed\b",
+                     line, re.IGNORECASE):
+            summary = "FAIL"
+            continue
+        verdict = VERDICT.match(line)
+        if not verdict:
+            continue
+        label = criterion_label(verdict["label"])
+        outcome = verdict["outcome"].upper()
+        prefix = re.match(rf"{ACCEPTANCE_PREFIX}(?=$|[\s:：])", label, re.IGNORECASE)
+        if prefix:
+            label = criterion_label(label[prefix.end():])
+        if label and (prefix or any(label in aliases for aliases in declared)):
             verdicts[label] = outcome
+        elif prefix:
+            if after_criteria or outcome == "FAIL":
+                summary = outcome
         elif outcome == "FAIL":
-            # An unclassified failure has no criterion to match to a later pass.
             return False
-    return "FAIL" not in verdicts.values() and bool(checkboxes or summary or verdicts)
+    if summary == "FAIL" or "FAIL" in verdicts.values():
+        return False
+    if summary in {"PASS", "USER_ACCEPTED"}:
+        return True
+    if declared:
+        return all(aliases & verdicts.keys() for aliases in declared)
+    return checked or bool(verdicts)
 
 
 CACHE_NAMES = {".venv", ".pytest_cache", "__pycache__", ".ruff_cache", ".mypy_cache", "node_modules"}
@@ -441,21 +508,23 @@ def unchanged_file(path, initial):
             and current.st_ctime_ns == initial.st_ctime_ns and current.st_nlink == 1)
 
 
-def clone_duplicate(source, original, source_stat, original_stat, digest):
-    if any(in_use(path, recursive=False) for path in (source, original)):
-        return False
-    if (source_stat.st_uid, source_stat.st_gid) != (original_stat.st_uid, original_stat.st_gid):
-        return False
-    # Copying a clone should preserve each duplicate's metadata. Skip entries whose
-    # extended attributes or ACLs differ from the canonical file.
+def same_metadata(left, right):
     metadata = []
-    for path in (source, original):
+    for path in (left, right):
+        info = path.lstat()
         attrs = run("xattr", "-lx", path)
         acl = run("ls", "-lde", path)
         if attrs.returncode or acl.returncode:
             return False
-        metadata.append((attrs.stdout, acl.stdout.splitlines()[1:]))
-    if metadata[0] != metadata[1]:
+        metadata.append((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode),
+                         attrs.stdout, acl.stdout.splitlines()[1:]))
+    return metadata[0] == metadata[1]
+
+
+def clone_duplicate(source, original, source_stat, original_stat, digest):
+    if any(in_use(path, recursive=False) for path in (source, original)):
+        return False
+    if (source_stat.st_uid, source_stat.st_gid) != (original_stat.st_uid, original_stat.st_gid):
         return False
     with tempfile.TemporaryDirectory(dir=original.parent, prefix=f".{original.name}.dedupe-") as temp_dir:
         tmp = Path(temp_dir) / original.name
@@ -469,6 +538,8 @@ def clone_duplicate(source, original, source_stat, original_stat, digest):
             return False
         # Hashing the cloned file can update its access time.
         os.utime(tmp, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        if not same_metadata(tmp, original):
+            return False
         os.replace(tmp, original)
         return True
 
@@ -488,6 +559,102 @@ def filesystem_free(path):
     return shutil.disk_usage(path).free
 
 
+class TicketPathRules:
+    def __init__(self, cleanup, issue, related, protected_refs, candidates):
+        self.cleanup = cleanup
+        self.issue = issue
+        self.protected_refs = protected_refs
+        self.archives = archive_rules(related, cleanup.args.archive_manifest)
+        self.verified = {path for path, rule in self.archives.items() if archive_verified(path, rule)}
+        self.disposable = {
+            normalized(value) for state, _ in related for entry in objects(state)
+            for value in items(entry.get("disposable_paths"))
+            if isinstance(value, str) and Path(value).expanduser().is_absolute()
+        }
+        self.foreign = cleanup.foreign_paths(issue)
+        self.followups = {path.parent for path, (_, state, _) in cleanup.records.items()
+                          if state.get("followup") or state.get("pending_followup")}
+        for candidate in candidates:
+            for directory in ancestors(candidate):
+                if not any(root != directory and contains(root, directory) for root in cleanup.roots):
+                    continue
+                state_file = directory / "STATE.json"
+                if state_file not in cleanup.records and state_file.is_file():
+                    if state_file.is_symlink():
+                        self.followups.add(directory)
+                        continue
+                    try:
+                        state = read_json(state_file)
+                    except (OSError, ValueError):
+                        self.followups.add(directory)
+                    else:
+                        if isinstance(state, dict) and (state.get("followup") or state.get("pending_followup")):
+                            self.followups.add(directory)
+        self.boundaries = self.foreign | self.followups | (self.archives.keys() - self.verified)
+        self.candidates = candidates
+        self._peers = None
+
+    def reason(self, path, *, cache_link=False):
+        for roots, reason in ((self.foreign, "different_issue"),
+                              (self.followups, "pending_followup"),
+                              (self.archives.keys() - self.verified, "archive_recovery_unverified")):
+            if any(contains(root, path) for root in roots):
+                return reason
+        return self.cleanup.static_reason(path, self.protected_refs, self.issue, cache_link=cache_link)
+
+    def contains_boundary(self, path):
+        return any(root != path and contains(path, root) for root in self.boundaries)
+
+    def archive_covers(self, path):
+        required = {root for root in self.archives if contains(root, path)}
+        return bool(required) and required <= self.verified
+
+    def disposable_covers(self, path):
+        return any(contains(root, path) for root in self.disposable)
+
+    def retained_peers(self):
+        if self._peers is None:
+            self._peers = set(self.protected_refs)
+            for root in self.candidates:
+                if root in self.cleanup.worktrees or not root.is_dir() or symlinked(root):
+                    continue
+                for path in walk(root):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    if self.reason(path) or not any(
+                        rebuildable(parent) or self.disposable_covers(parent)
+                        or self.archive_covers(parent) or parent in self.cleanup.worktrees
+                        for parent in path.parents
+                        if any(contains(candidate, parent) for candidate in self.candidates)
+                    ):
+                        # No deletion depends on two candidates vouching for each other.
+                        # A peer must be protected or outside every disposable subtree.
+                        self._peers.add(path)
+        return self._peers
+
+    def ordinary_file_is_redundant(self, path, copy_root):
+        if self.archive_covers(path) or self.disposable_covers(path):
+            return True
+        if copy_root is None:
+            return False
+        if self.cleanup.redundant_copy(copy_root, path):
+            return True
+        original_size = path.stat().st_size
+        digest = None
+        for peer in self.retained_peers():
+            if contains(copy_root, peer) or symlinked(peer) or not peer.is_file():
+                continue
+            try:
+                if peer.stat().st_size == original_size:
+                    if digest is None:
+                        digest = sha256(path)
+                    if sha256(peer) == digest:
+                        return True
+            except OSError:
+                continue
+        return False
+
+
 class TicketCleanup:
     def __init__(self, args):
         self.args = args
@@ -505,13 +672,17 @@ class TicketCleanup:
         for path in record_files([Path(p).expanduser().resolve() for p in args.evidence_root]):
             content = path.read_text(encoding="utf-8")
             state = json.loads(content) if path.name == "STATE.json" else {}
-            numbers = ticket_numbers(str(path.relative_to(next(root for root in self.roots if contains(root, path)))))
-            for key in ("issue", "issue_number", "ticket_id", "issue_url"):
+            root = next(root for root in self.roots if contains(root, path))
+            relative = path.relative_to(root)
+            numbers = ticket_numbers(str(relative))
+            if len(relative.parts) > 1:
+                numbers.update(ticket_numbers(relative.parts[0], shorthand=True))
+            for key in ("issue", "issue_number", "ticket_id", "task_id", "issue_url"):
                 value = state.get(key)
                 if isinstance(value, int):
                     numbers.add(value)
                 elif isinstance(value, str):
-                    numbers.update(ticket_numbers(value))
+                    numbers.update(ticket_numbers(value, shorthand=True))
                     if value.isdecimal():
                         numbers.add(int(value))
                     url = re.search(r"/issues/(\d+)$", value)
@@ -524,6 +695,21 @@ class TicketCleanup:
             self.protected.add(normalized(args.archive_manifest))
         self.protected.update(path.resolve() for path in list(self.protected))
 
+    def path_numbers(self, path):
+        return ticket_numbers(path.name, shorthand=path.parent in self.roots)
+
+    def worktree_numbers(self, path):
+        branch = self.worktrees[path].get("branch", "")
+        return self.path_numbers(path) | ticket_numbers(branch, shorthand=True)
+
+    def foreign_paths(self, issue):
+        paths = {path for path in self.worktrees if self.worktree_numbers(path) - {issue}}
+        for numbers, state, content in self.records.values():
+            if numbers != {issue}:
+                paths.update(recorded_paths(state))
+                paths.update(references(content))
+        return paths
+
     def discover(self, issue):
         registered = set()
         related = []
@@ -533,16 +719,13 @@ class TicketCleanup:
                 registered.update(recorded_paths(state))
                 registered.update(path for path in references(content)
                                   if any(contains(root, path) for root in self.roots) and path.exists())
-        for path, metadata in self.worktrees.items():
-            if path not in {self.root, self.primary} and (
-                ticket_numbers(path.name) == {issue}
-                or ticket_numbers(metadata.get("branch", "")) == {issue}
-            ):
+        for path in self.worktrees:
+            if path not in {self.root, self.primary} and self.worktree_numbers(path) == {issue}:
                 registered.add(path)
         for root in self.roots:
             if root.is_dir():
                 for path in walk(root):
-                    if path != root and not path.is_symlink() and path.is_dir() and ticket_numbers(path.name) == {issue}:
+                    if path != root and not path.is_symlink() and path.is_dir() and self.path_numbers(path) == {issue}:
                         registered.add(path)
         return registered, related
 
@@ -552,14 +735,13 @@ class TicketCleanup:
             candidates = set()
             for values, _, _ in self.records.values():
                 candidates.update(values)
-            for path, entry in self.worktrees.items():
+            for path in self.worktrees:
                 if path not in {self.root, self.primary}:
-                    candidates.update(ticket_numbers(path.name))
-                    candidates.update(ticket_numbers(entry.get("branch", "")))
+                    candidates.update(self.worktree_numbers(path))
             for root in self.roots:
                 for path in walk(root):
                     if path != root and path.is_dir():
-                        candidates.update(ticket_numbers(path.name))
+                        candidates.update(self.path_numbers(path))
             if self.ledger.is_dir():
                 for path in self.ledger.glob("issue-*.json"):
                     match = re.fullmatch(r"issue-(\d+)\.json", path.name)
@@ -571,8 +753,8 @@ class TicketCleanup:
                     numbers.add(issue)
         return sorted(numbers)
 
-    def static_reason(self, path, protected_refs, issue):
-        if symlinked(path):
+    def static_reason(self, path, protected_refs, issue, *, cache_link=False):
+        if not cache_link and symlinked(path):
             return "symlink_path"
         if path in {self.root, self.primary} or any(
             contains(path, root) for root in [self.root, self.primary, *self.roots]
@@ -587,10 +769,10 @@ class TicketCleanup:
         if any(fnmatch.fnmatch(str(part), pattern) or fnmatch.fnmatch(part.name, pattern)
                for part in ancestors(path) for pattern in self.args.protected_glob):
             return "protected_path"
-        numbers = ticket_numbers(path.name)
-        if numbers - {issue}:
+        if any(self.path_numbers(part) - {issue} for part in ancestors(path)
+               if any(contains(root, part) and root != part for root in self.roots)):
             return "different_issue"
-        if any(contains(ref, path) for ref in protected_refs) or protected_leaf(path):
+        if any(contains(ref, path) for ref in protected_refs) or (not cache_link and protected_leaf(path)):
             return "sole_or_fixed_evidence"
         return None
 
@@ -619,8 +801,6 @@ class TicketCleanup:
         except CleanupError:
             return "unverifiable_worktree_status"
         refs = [ref for ref in remotes if ref != "refs/remotes/origin/HEAD"]
-        if not refs and run("git", "-C", self.root, "remote", "get-url", "origin").returncode:
-            refs = ["refs/heads/main"]
         if not any(run("git", "-C", self.root, "merge-base", "--is-ancestor", head, ref).returncode == 0
                    for ref in refs):
             return "unmerged_unique_commits"
@@ -631,46 +811,47 @@ class TicketCleanup:
         path = Path(name)
         return path.name in CACHE_NAMES or path.name == ".coverage" or path.suffix == ".pyc"
 
-    def path_plan(self, paths, protected_refs, issue, previous, related):
+    def cache_roots(self, path):
+        return [path / entry[3:].rstrip("/") for entry in self.ignored_entries(path)
+                if entry.startswith("!! ") and Path(entry[3:].rstrip("/")).name in CACHE_NAMES
+                and not symlinked(path / entry[3:].rstrip("/"))]
+
+    def path_plan(self, paths, previous, related, rules):
         outcomes = {}
-        archives = archive_rules(related, self.args.archive_manifest)
+        copy_contexts = {}
         abandoned = any(state.get("acceptance_status") == "abandoned"
                         and any(state.get(key) for key in ("acceptance_reference", "acceptance_ref",
                                                            "acceptance_owner", "owner"))
                         for state, _ in related)
 
-        def assess(path, generated=False, copy_root=None):
+        def assess(path, cache=False, copy_root=None):
             if path in outcomes:
                 return outcomes[path]["status"]
+            prior = previous.get(str(path), {})
+            if prior.get("status") in {"freed", "already_freed"} and not path.exists() and not symlinked(path):
+                outcomes[path] = {**prior, "status": "already_freed"}
+                return "already_freed"
             if path not in self.worktrees and not any(
                 contains(root, path) and root != path for root in self.roots
             ):
                 outcomes[path] = retained("outside_candidate_roots")
                 return "retained"
 
-            reason = self.static_reason(path, protected_refs, issue)
+            reason = rules.reason(path)
             if not path.exists() and not reason:
-                if previous.get(str(path), {}).get("status") in {"freed", "already_freed"}:
-                    outcomes[path] = {**previous[str(path)], "status": "already_freed"}
-                else:
-                    outcomes[path] = retained("unknown_missing_without_freed_record")
-                return outcomes[path]["status"]
-
-            if path in archives and not archive_verified(path, archives[path]):
-                reason = "archive_recovery_unverified"
+                outcomes[path] = retained("unknown_missing_without_freed_record")
+                return "retained"
             is_worktree = path in self.worktrees or (path / ".git").exists()
-            if (path / "STATE.json") in self.records:
-                _, state, _ = self.records[path / "STATE.json"]
-                if state.get("followup") or state.get("pending_followup"):
-                    reason = reason or "pending_followup"
             if reason:
                 if reason in {"protected_path", "active_or_service_referenced"} and path.is_dir() and not is_worktree:
                     specific = self.protected | self.active | {self.ledger, self.root, *self.roots}
-                    if any(contains(path, ref) and path != ref for ref in specific) and not any(
-                        contains(ref, path) for ref in self.protected | self.active
+                    enclosed = {ref for ref in specific if contains(path, ref) and ref != path}
+                    if enclosed and not any(contains(ref, path) for ref in self.protected | self.active) and not (
+                        reason == "active_or_service_referenced"
+                        and any(ref.parent == path and not ref.is_dir() for ref in self.active)
                     ):
                         for child in sorted(path.iterdir()):
-                            if child.is_dir() or child in paths or protected_leaf(child) or child in protected_refs:
+                            if child.is_dir() or child in paths or protected_leaf(child) or child in rules.protected_refs:
                                 assess(child)
                         reason = "contains_retained_children"
                 outcomes[path] = retained(reason)
@@ -678,88 +859,105 @@ class TicketCleanup:
 
             if is_worktree:
                 reason = self.git_reason(path, abandoned)
-                if reason is None and any(
-                    descendant != path and (
-                        self.static_reason(descendant, protected_refs, issue)
-                        or descendant in archives and not archive_verified(descendant, archives[descendant])
-                        or descendant in self.worktrees or (
-                            descendant.is_dir() and (descendant / ".git").exists()
+                if reason is None:
+                    caches = self.cache_roots(path)
+                    if rules.contains_boundary(path) or any(
+                        descendant != path and (
+                            rules.reason(descendant, cache_link=self.ignored_cache_link(descendant, caches))
+                            or descendant in self.worktrees
+                            or not descendant.is_symlink() and (descendant / ".git").exists()
                         )
-                    )
-                    for descendant in walk(path)
-                ):
-                    reason = "contains_retained_children"
+                        for descendant in walk(path)
+                    ):
+                        reason = "contains_retained_children"
                 if reason is None and in_use(path):
                     reason = "active_or_service_referenced"
                 if reason is None and path not in self.worktrees:
                     reason = "unregistered_worktree"
-                # Reachability is checked separately before any apply.
-                outcomes[path] = retained(reason) if reason else {"status": "eligible", "kind": "worktree", "abandoned": abandoned}
+                outcomes[path] = retained(reason) if reason else {
+                    "status": "eligible", "kind": "worktree", "abandoned": abandoned,
+                }
             elif path.is_dir():
-                generated = generated or path.name in BUILD_NAMES or path.name.startswith("test-run-")
-                if copy_root is None and rebuildable(path) and not generated:
+                cache = cache or path.name in CACHE_NAMES
+                if copy_root is None and (rebuildable(path) or rules.disposable_covers(path)
+                                          or rules.archive_covers(path)):
                     copy_root = path
-                can_rebuild = generated or copy_root is not None
-                blocking = False
+                blocking = rules.contains_boundary(path)
                 for child in sorted(path.iterdir()):
-                    if not child.is_dir() and not child.is_symlink() and child not in paths:
-                        why = self.static_reason(child, protected_refs, issue)
-                        if child in archives and not archive_verified(child, archives[child]):
-                            why = "archive_recovery_unverified"
-                        if why:
-                            outcomes[child] = retained(why)
-                            blocking = True
-                        elif not generated and (copy_root is None or not self.redundant_copy(copy_root, child)):
-                            outcomes[child] = retained("sole_or_unverified_evidence")
-                            blocking = True
-                    else:
-                        child_status = assess(child, generated, copy_root)
-                        blocking |= child_status == "retained"
+                    if child.is_symlink() or child.is_dir():
+                        blocking |= assess(child, cache, copy_root) == "retained"
+                    elif why := rules.reason(child):
+                        outcomes[child] = retained(why)
+                        blocking = True
+                    elif not cache and not rules.ordinary_file_is_redundant(child, copy_root):
+                        outcomes[child] = retained("sole_or_unverified_evidence")
+                        blocking = True
                 if blocking:
                     outcomes[path] = retained("contains_retained_children")
-                elif not can_rebuild:
+                elif not cache and copy_root is None:
                     outcomes[path] = retained("unclassified_directory")
                 elif in_use(path):
                     outcomes[path] = retained("active_or_service_referenced")
                 else:
                     outcomes[path] = {"status": "eligible", "kind": "copy"}
+                    copy_contexts[path] = (copy_root, cache)
             else:
                 outcomes[path] = retained("sole_or_unverified_evidence")
             return outcomes[path]["status"]
 
         for path in sorted(paths, key=lambda p: (len(p.parts), str(p))):
             assess(path)
-        return outcomes
+        return outcomes, copy_contexts
+
+    @staticmethod
+    def ignored_cache_link(path, roots):
+        return path.is_symlink() and any(path != root and contains(root, path) for root in roots)
 
     def redundant_copy(self, directory, path):
         result = subprocess.run(["git", "-C", self.root, "show", f"HEAD:{path.relative_to(directory)}"],
                                 capture_output=True)
         return result.returncode == 0 and path.read_bytes() == result.stdout
 
-    def remove(self, path, kind, issue, protected_refs, abandoned=False):
+    def remove(self, path, kind, rules, *, abandoned=False, copy_context=(None, False)):
         if in_use(path):
             raise CleanupError("candidate became active")
-        for item in walk(path):
-            if reason := self.static_reason(item, protected_refs, issue):
-                raise CleanupError(f"candidate changed: {reason} at {item}")
+        caches = []
         if kind == "worktree":
             if reason := self.git_reason(path, abandoned):
                 raise CleanupError(reason)
+            caches = self.cache_roots(path)
+        copy_root, cache = copy_context
+        if rules.contains_boundary(path):
+            raise CleanupError("candidate contains a protected subtree")
+        if any(intersects(path, root) and not archive_verified(root, rule)
+               for root, rule in rules.archives.items()):
+            raise CleanupError("archive_recovery_unverified")
+        for item in walk(path):
+            cache_link = self.ignored_cache_link(item, caches)
+            if reason := rules.reason(item, cache_link=cache_link):
+                raise CleanupError(f"candidate changed: {reason} at {item}")
+            if kind == "copy" and item.is_file() and not cache and not rules.ordinary_file_is_redundant(
+                item, copy_root
+            ):
+                raise CleanupError(f"candidate changed: sole_or_unverified_evidence at {item}")
+        if kind == "worktree":
             for entry in self.ignored_entries(path):
                 if not entry.startswith("!! ") or not self.allowed_ignored(entry[3:].rstrip("/")):
                     raise CleanupError("worktree status changed during cleanup")
-                cache = path / entry[3:].rstrip("/")
-                if symlinked(cache) or any(protected_leaf(item) for item in walk(cache)):
+                cache_path = path / entry[3:].rstrip("/")
+                if symlinked(cache_path) or any(
+                    not item.is_symlink() and protected_leaf(item) for item in walk(cache_path)
+                ):
                     raise CleanupError("protected cache content")
-                if cache.is_dir():
-                    shutil.rmtree(cache)
+                if cache_path.is_dir():
+                    shutil.rmtree(cache_path)
                 else:
-                    cache.unlink()
+                    cache_path.unlink()
             checked("git", "-C", self.root, "worktree", "remove", path)
         else:
             shutil.rmtree(path)
 
-    def dedupe(self, plan, issue, history):
+    def dedupe(self, plan, rules, history):
         groups = {}
         visited = set()
         filesystems = {}
@@ -776,6 +974,8 @@ class TicketCleanup:
                     continue
                 visited.add(path)
                 try:
+                    if any(contains(boundary, path) for boundary in rules.boundaries):
+                        continue
                     if symlinked(path) or any(
                         contains(ancestor, path) and outcome.get("reason") in {
                             "different_issue", "protected_path", "active_or_service_referenced",
@@ -793,7 +993,7 @@ class TicketCleanup:
                         continue
                     if any(protected_leaf(part) for part in ancestors(path) if part != path):
                         continue
-                    if any(ticket_numbers(part.name) - {issue} for part in ancestors(path)
+                    if any(self.path_numbers(part) - {rules.issue} for part in ancestors(path)
                            if contains(root, part)):
                         continue
                     info = path.lstat()
@@ -865,7 +1065,8 @@ class TicketCleanup:
                                     protected_refs.add(normalized(value))
                 else:
                     protected_refs.update(path for path in references(content) if path.is_file())
-            plan = self.path_plan(paths, protected_refs, issue, old.get("paths", {}), related)
+            rules = TicketPathRules(self, issue, related, protected_refs, paths)
+            plan, copy_contexts = self.path_plan(paths, old.get("paths", {}), related, rules)
             report["paths"] = {str(path): result for path, result in plan.items()}
             if self.args.apply:
                 before = filesystem_free(self.root)
@@ -881,8 +1082,9 @@ class TicketCleanup:
                         if any(contains(path, child) for child in failed):
                             raise CleanupError("contains_failed_children")
                         size = logical_size(path)
-                        self.remove(path, result["kind"], issue, protected_refs,
-                                    result.get("abandoned", False))
+                        self.remove(path, result["kind"], rules,
+                                    abandoned=result.get("abandoned", False),
+                                    copy_context=copy_contexts.get(path, (None, False)))
                         result.update(status="freed", logical_bytes=size)
                         report["reclaimed_logical_bytes"] += size
                         report["total_reclaimed_logical_bytes"] += size
@@ -891,14 +1093,9 @@ class TicketCleanup:
                         result.update(status="failed", reason=str(error))
                         failed.add(path)
                         atomic_json(target, report)
-                if old.get("prune_pending") or any(value.get("kind") == "worktree" and value["status"] == "freed" for value in plan.values()):
-                    try:
-                        checked("git", "-C", self.root, "worktree", "prune")
-                    except (OSError, CleanupError) as error:
-                        report.update(prune_pending=True, prune_error=str(error))
                 history = dict(old.get("dedupe_history", {}))
                 report.update(deduped_files={}, dedupe_history=history)
-                for path, info in self.dedupe(plan, issue, history):
+                for path, info in self.dedupe(plan, rules, history):
                     report["deduped_files"][str(path)] = info
                     history[str(path)] = info
                     report["deduped_logical_bytes"] += info["size"]
@@ -907,7 +1104,7 @@ class TicketCleanup:
                 if report["reclaimed_logical_bytes"] or report["deduped_logical_bytes"]:
                     report["container_free_delta_bytes"] = filesystem_free(self.root) - before
                     report["total_container_free_delta_bytes"] += report["container_free_delta_bytes"]
-                if not failed and not report.get("prune_pending"):
+                if not failed:
                     report["status"] = "completed"
                 if not self.args.no_writeback:
                     report.update(writeback_pending=True)
@@ -943,21 +1140,14 @@ def uuids(value):
 
 
 def epoch(value):
+    if value is None or value == "":
+        return 0.0
     if isinstance(value, bool):
-        return 0.0
-    try:
-        number = float(value)
-    except (ValueError, TypeError, OverflowError):
-        return 0.0
-    if not math.isfinite(number) or number <= 0:
-        return 0.0
+        raise ValueError("boolean activity timestamp")
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ValueError("invalid activity timestamp")
     return number / 1000 if number > 10_000_000_000 else number
-
-
-def best_epoch(values, row=None):
-    if row is not None:
-        return max((epoch(row[name]) for name in values if name in row), default=0.0)
-    return max((epoch(value) for value in values), default=0.0)
 
 
 @contextmanager
@@ -1072,17 +1262,19 @@ def closed_handoff(state):
 
 def handoff_references(roots):
     found = set()
+    ignored = {".git", ".claude", ".agents", ".venv", "node_modules", "__pycache__"}
     for supplied in roots:
-        root = Path(supplied).expanduser().resolve(strict=True)
+        supplied_path = Path(supplied).expanduser()
+        if supplied_path.is_symlink():
+            raise OSError(f"unverifiable symlink to handoff root: {supplied_path}")
+        root = supplied_path.resolve(strict=True)
         if not root.is_dir():
             raise OSError(f"handoff root is not a directory: {root}")
         stack = [root]
         while stack:
             path = stack.pop()
             if path.is_symlink():
-                if path.is_dir() or path.suffix.lower() in {".md", ".json"}:
-                    raise OSError(f"unverifiable symlink in handoff root: {path}")
-                continue
+                raise OSError(f"unverifiable symlink in handoff root: {path}")
             if path.is_dir():
                 state_file = path / "STATE.json"
                 if state_file.is_file() and not state_file.is_symlink():
@@ -1091,7 +1283,12 @@ def handoff_references(roots):
                         raise CleanupError("handoff state is not an object")
                     if closed_handoff(state):
                         continue
-                stack.extend(child for child in path.iterdir() if child.name != ".git")
+                for child in path.iterdir():
+                    if child.name in ignored:
+                        continue
+                    if not child.is_symlink() and child.is_dir() and (child / ".git").exists():
+                        continue
+                    stack.append(child)
             elif path.suffix.lower() in {".md", ".json"}:
                 found.update(uuids(path.read_text(encoding="utf-8")))
     return found
@@ -1117,7 +1314,8 @@ class SessionInventory:
             raise CleanupError(f"unverifiable_last_activity: {error}") from error
         for uuid, row in self.rows.items():
             self.reasons[uuid] = []
-            self.activity[uuid] = best_epoch(ACTIVITY_COLUMNS, row)
+            self.activity[uuid] = 0.0
+            self.add_activity(uuid, (row[name] for name in ACTIVITY_COLUMNS if name in row))
             self.original_paths[uuid] = row.get("rollout_path")
             self.rollouts[uuid] = set(registered_rollouts(home, row.get("rollout_path")))
         try:
@@ -1135,7 +1333,7 @@ class SessionInventory:
                 for key, value in values.items():
                     for uuid in uuids(key) & self.rows.keys():
                         timestamps = items(value) if isinstance(value, dict) else (value,)
-                        self.activity[uuid] = max(self.activity[uuid], best_epoch(timestamps))
+                        self.add_activity(uuid, timestamps)
         except (OSError, sqlite3.Error, ValueError, TypeError, CleanupError):
             self.globals = []
             self.protect_all("unverifiable_pin_state")
@@ -1146,7 +1344,7 @@ class SessionInventory:
             for uuid, paths in self.rollouts.items():
                 for path in paths:
                     if path.is_file():
-                        self.activity[uuid] = max(self.activity[uuid], epoch(path.stat().st_mtime))
+                        self.add_activity(uuid, (path.stat().st_mtime,))
         except OSError:
             self.protect_all("unverifiable_last_activity")
         for uuid, activity in self.activity.items():
@@ -1155,6 +1353,15 @@ class SessionInventory:
             elif now - activity <= self.inactive_seconds:
                 self.protect(uuid, "within_retention_window")
         self.apply_protections(handoff_roots)
+
+    def add_activity(self, uuid, values):
+        for value in values:
+            try:
+                timestamp = epoch(value)
+            except (TypeError, ValueError, OverflowError):
+                self.protect(uuid, "unverifiable_last_activity")
+            else:
+                self.activity[uuid] = max(self.activity[uuid], timestamp)
 
     def apply_protections(self, handoff_roots):
         try:
@@ -1265,7 +1472,7 @@ class SessionInventory:
                 for record in db.execute(f'SELECT thread_id, {selected} FROM "{table}"'):
                     uuid = record["thread_id"]
                     if uuid in self.activity:
-                        self.activity[uuid] = max(self.activity[uuid], best_epoch(timestamps, dict(record)))
+                        self.add_activity(uuid, (record[name] for name in timestamps))
         if not read_any:
             raise CleanupError("unrecognized thread history schema")
 
@@ -1341,10 +1548,12 @@ def residue_paths(home, uuid, raw_path):
     return sorted(path for path in found if path.is_file() and not symlinked(path))
 
 
-def remove_residue(home, uuid, original_path):
+def remove_residue(home, uuid, original_path, *, pending_paths=None):
     removed = []
     skipped = []
     for path in residue_paths(home, uuid, original_path):
+        if pending_paths is not None and path not in pending_paths:
+            continue
         try:
             info = path.lstat()
             own_lock = home / "thread-writer-locks" / f"{uuid}.lock"
@@ -1388,7 +1597,43 @@ def delete_session(args, home, uuid, preview):
     except (OSError, sqlite3.Error) as error:
         return {**retained("native_delete_incomplete"), "error": str(error)}
     removed, skipped = remove_residue(home, uuid, original)
-    return {"status": "deleted", "removed_residue": removed, "retained_residue": skipped}
+    return {"status": "deleted", "original_rollout_path": original,
+            "removed_residue": removed, "retained_residue": skipped}
+
+
+def pending_residue(previous, home):
+    if previous.get("codex_home") != str(home):
+        return {}
+    pending = {}
+    for uuid, result in previous.get("results", {}).items():
+        if (re.fullmatch(UUID, uuid) and result.get("status") in {"deleted", "residue_pending"}
+                and result.get("retained_residue")):
+            old_candidate = previous.get("candidates", {}).get(uuid, {})
+            pending[uuid] = {**result, "original_rollout_path": result.get(
+                "original_rollout_path", old_candidate.get("rollout_path"),
+            )}
+    return pending
+
+
+def retry_residue(home, uuid, previous):
+    pending_paths = {normalized(entry["path"]) for entry in previous["retained_residue"]}
+    original = previous.get("original_rollout_path")
+    if not native_rollout_is_scoped(home, uuid, original):
+        original = None
+    try:
+        if not verify_absent(home, uuid):
+            return {**previous, "status": "residue_pending", "residue_retry_error": "thread_reappeared"}
+        removed, skipped = remove_residue(home, uuid, original, pending_paths=pending_paths)
+        # An existing protected or unrecognized path is deliberately left pending.
+        observed = set(removed) | {item["path"] for item in skipped}
+        skipped.extend({"path": str(path), "reason": "unverified_residue_path"}
+                       for path in sorted(pending_paths)
+                       if str(path) not in observed and (path.exists() or path.is_symlink()))
+    except (OSError, sqlite3.Error) as error:
+        return {**previous, "status": "residue_pending", "residue_retry_error": str(error)}
+    return {"status": "deleted", "original_rollout_path": original,
+            "removed_residue": previous.get("removed_residue", []) + removed,
+            "retained_residue": skipped}
 
 
 def apply_sessions(args, home, now, auth, ledger):
@@ -1396,18 +1641,22 @@ def apply_sessions(args, home, now, auth, ledger):
     latest = ledger / "latest.json"
     with ledger_lock(ledger, "sessions", apply=True):
         inventory = SessionInventory(home, now, args.inactive_days, args.handoff_root)
+        pending = pending_residue(read_json(latest), home) if latest.exists() else {}
         report = inventory.report()
         candidates = preview_candidates(args.from_preview, home) if args.from_preview else report["candidates"]
         report.update(status="partial", timestamp=iso_now(), requirement_id=args.requirement_id,
-                      authorization_id=None, results={}, container_free_delta_bytes=0)
+                      authorization_id=None, results=dict(pending), container_free_delta_bytes=0)
         if auth:
             report.update(auth)
         before = filesystem_free(home)
         atomic_json(target, report)
         partial = False
-        for uuid, snapshot in sorted(candidates.items()):
+        for uuid in sorted(candidates.keys() | pending.keys()):
             try:
-                result = delete_session(args, home, uuid, snapshot)
+                if uuid in pending:
+                    result = retry_residue(home, uuid, pending[uuid])
+                else:
+                    result = delete_session(args, home, uuid, candidates[uuid])
             except (OSError, sqlite3.Error, CleanupError) as error:
                 result = {**retained("session_cleanup_failed"), "error": str(error)}
             report["results"][uuid] = result
@@ -1415,6 +1664,7 @@ def apply_sessions(args, home, now, auth, ledger):
                 "native_delete_failed", "native_delete_incomplete", "session_cleanup_failed",
             } or bool(result.get("retained_residue"))
             atomic_json(target, report)
+            atomic_json(latest, report)
         report["status"] = "partial" if partial else "completed"
         report["container_free_delta_bytes"] = filesystem_free(home) - before
         atomic_json(target, report)
