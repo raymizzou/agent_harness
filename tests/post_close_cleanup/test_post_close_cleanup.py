@@ -801,3 +801,87 @@ def test_r03_05_foreign_registered_directory_protects_its_worktree(sandbox):
         assert result["eligible"] == [str(clean)]
         assert str(public) in git("worktree", "list", "--porcelain")
     assert public.is_dir() and not clean.exists()
+
+
+def test_r04_01_outer_scan_root_supplies_explicit_registration_owner(sandbox):
+    _, worktrees, evidence, worktree, git, _, _, options, _, run = sandbox
+    shared = worktree(worktrees / "shared")
+    local_root, outer = evidence / "current", evidence / "ticket99"
+    inner = outer / "handoffs"
+    local_state, outer_state = local_root / "ticket42" / "STATE.json", inner / "STATE.json"
+    for state, fields in ((local_state, {"issue_number": 42}), (outer_state, {})):
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({**fields, "registered_paths": [str(shared)]}))
+    opts = {**options, "evidence_root": [str(local_root), str(outer), str(inner)]}
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback", options=opts)
+        retained(result, shared, "different_issue")
+        assert not result["eligible"]
+        assert str(shared) in git("worktree", "list", "--porcelain")
+
+
+@pytest.mark.parametrize("source", ["state", "citation"])
+def test_r04_02_specific_inner_scan_root_references_still_protect_children(sandbox, source):
+    _, _, evidence, worktree, git, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    inner = task / "accept-group"
+    public = worktree(inner / "public")
+    clean = task / "accept-clean"
+    clean.mkdir()
+    (clean / "result.txt").write_bytes(b"123456789")
+    if source == "state":
+        foreign = evidence / "ticket99" / "STATE.json"
+        foreign.parent.mkdir()
+        foreign.write_text(json.dumps({"issue_number": 99, "registered_paths": [str(inner), str(evidence), "/"]}))
+    else:
+        issue.write_text(json.dumps({**json.loads(issue.read_text()), "body": f"Keep {inner}. Root: {evidence}."}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--evidence-root", str(inner), "--no-writeback")
+        if source == "state":
+            retained(result, inner, "different_issue")
+        retained(result, public, "different_issue" if source == "state" else "issue_referenced_evidence")
+        assert result["eligible"] == [str(clean)]
+        assert str(public) in git("worktree", "list", "--porcelain")
+    assert inner.is_dir() and public.is_dir() and not clean.exists()
+
+
+def test_r04_03_adjacent_markdown_and_wrapped_bare_targets_stay_protected(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    first, second, uri, left, right = [task / name for name in (
+        "accept-a", "accept-b(v2)", "accept-交付（定稿）", "accept-left", "accept-right",
+    )]
+    protected = (first, second, uri, left, right)
+    for path in protected:
+        path.mkdir(parents=True)
+        (path / "result.txt").write_text("evidence")
+    issue.write_text(json.dumps({**json.loads(issue.read_text()),
+                                 "body": f"[初验]({first})和[复验]({second})、[归档]({uri.as_uri()})",
+                                 "comments": [{"body": f"({left})、({right})"}]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        for path in protected:
+            retained(result, path, "issue_referenced_evidence")
+            assert (path / "result.txt").read_text() == "evidence"
+        assert result["eligible"] == []
+
+
+def test_r04_04_regular_numeric_file_names_do_not_claim_ticket_ownership(sandbox):
+    _, _, evidence, _, _, _, _, _, _, run = sandbox
+    task = evidence / "ticket42"
+    ordinary = task / "accept42" / "part-2.txt"
+    foreign = task / "accept42-evidence" / "issue99.txt"
+    for path in (ordinary, foreign):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"123456789")
+    single = run("--preview")
+    retained(single, foreign.parent, "different_issue")
+    assert single["eligible"] == [str(ordinary.parent)]
+    assert single["eligible_logical_bytes"] == 9
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--evidence-root", str(task), "--no-writeback")
+        retained(result, foreign, "different_issue")
+        assert result["eligible"] == [str(ordinary.parent)]
+        assert result["eligible_logical_bytes"] == 9
+        assert foreign.read_bytes() == b"123456789"
+    assert result["freed"] == [str(ordinary.parent)] and not ordinary.exists()

@@ -120,18 +120,19 @@ def paths(value, embedded=True):
         boundary = rf"(?!(?<![\w+./?&=:-]){scheme})"
         url = rf"""{scheme}(?:(?![,;](?=\s|{scheme})){boundary}[^\s"'<>\x60{SEP}])+"""
         bare = rf"""(?<![\w/])/(?!/)(?:{boundary}[^\s"'<>|&\x60])*"""
-        lexer = rf"""(["'\x60])((?:{scheme}|/(?!/))[^"'\x60\n]*)\1|({url})|({bare})"""
+        markdown = rf"""\]\(\s*((?:{scheme}|/(?!/))(?:\([^()\s"'\x60]*\)|[^()\s"'\x60])+?)\s*\)"""
+        lexer = rf"""(["'\x60])((?:{scheme}|/(?!/))[^"'\x60\n]*)\1|{markdown}|({url})|({bare})"""
         for match in re.finditer(lexer, value):
-            quoted, uri, path = match[2], match[3], match[4]
+            literal, uri, path = match[2] or match[3], match[4], match[5]
             if path:
                 segments = (path, *re.split(f"[,;:：{SEP}]", path))
-                tokens.extend(p for segment in segments for p in unquoted_paths(segment))
-            elif quoted and quoted.startswith("/"):
-                tokens.append(quoted)
-                if value[:match.start()].endswith("PATH="):
-                    tokens.extend(p for p in quoted.split(":") if p.startswith("/"))
-            elif local := re.match(r"(?i)file://(?:localhost)?(/(?!/)[^?#]*)", quoted or uri):
-                tokens.extend(map(unquote, (local[1],) if quoted else unquoted_paths(local[1])))
+                tokens.extend(p for segment in segments for p in unquoted_paths(segment.lstrip("([（【《「『〔［｛")))
+            elif literal and literal.startswith("/"):
+                tokens.append(literal)
+                if match[2] and value[:match.start()].endswith("PATH="):
+                    tokens.extend(p for p in literal.split(":") if p.startswith("/"))
+            elif local := re.match(r"(?i)file://(?:localhost)?(/(?!/)[^?#]*)", literal or uri):
+                tokens.extend(map(unquote, (local[1],) if literal else unquoted_paths(local[1])))
     return {Path(os.path.normpath(token)) for token in tokens}
 
 def children(path):
@@ -189,7 +190,9 @@ class Cleanup:
         self.worktrees = {Path(fields[0].removeprefix("worktree ")): fields[1:]
                           for item in records if (fields := item.strip("\0").split("\0")) and fields[0]}
         roots = set(args.worktree_root or []) | set(args.evidence_root or [])
-        self.anchors = roots | {root.resolve() for root in roots} | {self.repo, next(iter(self.worktrees))}
+        all_roots = roots | {root.resolve() for root in roots}
+        self.top_anchors = {self.repo, next(iter(self.worktrees))} | {r for r in all_roots if all_roots.isdisjoint(r.parents)}
+        self.anchors = all_roots | self.top_anchors
         launchd = [Path.home() / "Library/LaunchAgents"] if args.launchd_dir is None else args.launchd_dir
         self.active = self.references({path for directory in launchd for file in directory.glob("*.plist")
                                        for path in paths(plistlib.loads(file.read_bytes()))})
@@ -214,7 +217,7 @@ class Cleanup:
 
     def references(self, raw):
         return {target for path in raw for target in (path, path.resolve())
-                if target != Path("/") and not any(anchor.is_relative_to(target) for anchor in self.anchors)}
+                if target != Path("/") and not any(anchor.is_relative_to(target) for anchor in self.top_anchors)}
 
     def is_worktree(self, path):
         dotgit = path / ".git"
@@ -273,9 +276,12 @@ class Cleanup:
         owners = {path: state_owners(state) for path, state in self.states.items()}
         registered_owners = {}
         for state_path, registered in ((p, state_paths(s)) for p, s in self.states.items() if s):
-            root = next((p for p in (state_path, *state_path.parents) if p in self.scan_roots), state_path)
-            nums = owners[state_path] or {num for part in state_path.relative_to(root).parts
-                                          for num in ticket_numbers(part, shorthand=True)} or ticket_numbers(root.name)
+            nums = owners[state_path]
+            for root in (p for p in (state_path, *state_path.parents) if p in self.scan_roots):
+                if nums:
+                    break
+                nums = {num for part in state_path.relative_to(root).parts
+                        for num in ticket_numbers(part, shorthand=True)} or ticket_numbers(root.name)
             for target in {p for path in registered for p in (path, path.resolve())}:
                 registered_owners.setdefault(target, set()).update(nums)
         foreign = self.references({target for target, nums in registered_owners.items() if nums - {issue}})
@@ -283,8 +289,8 @@ class Cleanup:
         for path, parts in self.worktree_parts.items():
             branch = next((f[7:] for f in self.worktrees[path] if f.startswith("branch ")), "")
             nums = ticket_numbers(branch, shorthand=True).union(
-                *(ticket_numbers(part.name, shorthand=True) | owners.get(part, set()) for part in parts or (path,)))
-            nums.update(registered_owners.get(path, ()))
+                *(ticket_numbers(part.name, shorthand=True) | owners.get(part, set()) | registered_owners.get(part, set())
+                  for part in parts or (path,)))
             if nums == {issue}:
                 candidates.add(path)
             elif issue in nums:
@@ -300,7 +306,8 @@ class Cleanup:
                 candidates.add(entry)
                 continue
             nested = self.entries[entry] if entry in self.entries else children(entry)
-            child_owners = {c: ticket_numbers(c.name, shorthand=not re.fullmatch(r"test-run-\d+", c.name))
+            child_owners = {c: ticket_numbers(c.name, shorthand=(c.is_dir() or c.is_symlink())
+                                              and not re.fullmatch(r"test-run-\d+", c.name))
                             | owners.get(c, set()) | registered_owners.get(c, set()) for c in nested}
             must_group = any(nums - {issue} or child in wrappers or child in self.worktrees
                              for child, nums in child_owners.items())
