@@ -1,10 +1,15 @@
-# Changelog
+# Changelog：post-close-cleanup
 
 ## v0.1.0
 
-- Preview local worktree and disposable-copy cleanup for a GitHub issue.
-- Keep work in progress, evidence, paths cited on the issue, and files used
-  by local services.
-- Apply after confirmation and a GitHub check for a closed issue.
-- Record logical bytes removed and the filesystem free-space change.
-- Post or update one summary comment per host, with a local-only option.
+首个版本：面向单张工单关闭时的交互式本地清理提示与安全回收约定。
+
+- 触发方式：不做后台自动触发；在用户表示工单可以关闭时，由负责任务的 Agent 先做只读盘点并顺口询问，用户明确确认后才执行清理。
+- 保留红线：保护主工作树、涉他/后续工单目录、未提交或未合入远端的改动、锁定或在用服务路径（含部署软链目标）、唯一交付证据及工单引用路径。
+- 执行边界：清理前核实工单已 `CLOSED`；工作树仅使用不带 `--force` 的 `git worktree remove` 且保留分支；软链只解绑链接本身，不跟随删除外部目标。
+- 结果留痕：记录清理前后空间变化，按主机在原工单维护单条简短回收记录评论（支持按用户要求跳过回写）。
+
+**尚未验证：**
+
+- 尚未建立 Eval 基线（待基于合成工单目录沙箱补充考题，检验“未确认不直删”“红线目录不误删”“干净已合入可清”三类行为）。
+- 尚未经 `npx skills` 以真实 tag 安装进业务仓库试跑。

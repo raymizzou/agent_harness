@@ -27,8 +27,7 @@
 agent_harness/
 ├── README.md
 ├── docs/decisions/     # 架构决策记录（ADR）
-├── skills/             # Skill 源文件，每个一个目录：SKILL.md、CHANGELOG.md
-└── tests/              # Skill 行为测试
+└── skills/             # Skill 源文件，每个一个目录：SKILL.md、CHANGELOG.md
 ```
 
 计划中：`evals/`（评估框架与合成案例）。
@@ -38,7 +37,7 @@ agent_harness/
 | 名字 | 状态 | 说明 |
 | --- | --- | --- |
 | [`pr-reviewer`](skills/pr-reviewer/SKILL.md) | v0.1.0，尚无 Eval 基线 | 独立、只读地评审一个 PR：问题背景与修法是否被遵循，测试是否完备。契约见 [Issue #6](https://github.com/raymizzou/agent_harness/issues/6) |
-| [`post-close-cleanup`](skills/post-close-cleanup/SKILL.md) | v0.1.0，待项目采用 | 关单时预览本票可清理工作树与临时副本，经用户确认后清理并记录结果。 |
+| [`post-close-cleanup`](skills/post-close-cleanup/SKILL.md) | v0.1.0，尚无 Eval 基线 | 工单关闭时只读盘点本票遗留工作树与临时副本并顺口提示用户，经明确确认后清理并留存一条回收记录 |
 
 ## 决策记录
 
