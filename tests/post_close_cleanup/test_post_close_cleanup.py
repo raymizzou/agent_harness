@@ -320,3 +320,241 @@ def test_calibrates_nested_worktree_ownership(sandbox):
     assert (unrelated / "index.html").read_text() == "<main>Tracked source</main>"
     assert guarded.is_dir()
     assert git("rev-parse", f"refs/heads/{branch}") == git("rev-parse", "main")
+
+
+def test_r01_01_keeps_copy_with_tracked_files(sandbox):
+    repo, _, _, _, git, _, _, _, _, run = sandbox
+    evidence = repo / "evidence"
+    copy = evidence / "ticket42" / "build"
+    clean = copy.with_name("dist")
+    copy.mkdir(parents=True)
+    clean.mkdir()
+    tracked = copy / "result.txt"
+    tracked.write_text("tracked output")
+    (clean / "result.txt").write_text("replaceable")
+    git("add", "--", tracked)
+    git("commit", "-qm", "track evidence fixture")
+    opts = ("--evidence-root", str(evidence), "--no-writeback")
+    for mode in ("--preview", "--apply"):
+        result = run(mode, *opts)
+        retained(result, copy, "protected_path")
+        assert result["eligible"] == [str(clean)]
+        assert tracked.read_text() == "tracked output"
+    assert not clean.exists()
+
+
+def test_r01_02_keeps_worktree_registered_by_two_issues(sandbox):
+    _, worktrees, evidence, worktree, git, _, _, _, _, run = sandbox
+    shared = worktree(worktrees / "shared")
+    alias = evidence.parent / "shared-alias"
+    alias.symlink_to(shared, target_is_directory=True)
+    for number, path in ((42, shared), (99, alias)):
+        directory = evidence / f"ticket{number}"
+        directory.mkdir()
+        (directory / "STATE.json").write_text(json.dumps({"issue_number": number, "registered_paths": [str(path)]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, shared, "different_issue")
+        assert result["eligible"] == []
+        assert str(shared) in git("worktree", "list", "--porcelain")
+
+
+def test_r01_03_keeps_foreign_directories_and_files_inside_copies(sandbox):
+    _, _, evidence, _, _, _, _, _, _, run = sandbox
+    task = evidence / "ticket42"
+    foreign_dir = task / "accept-run" / "ticket99" / "result.txt"
+    foreign_file = task / "accept-other" / "issue99.txt"
+    ordinary_file = task / "accept-clean" / "test-run-1" / "part-2.txt"
+    for path in (foreign_dir, foreign_file, ordinary_file):
+        path.parent.mkdir(parents=True)
+        path.write_text("data")
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, foreign_dir.parents[1], "different_issue")
+        retained(result, foreign_file.parent, "different_issue")
+        assert result["eligible_logical_bytes"] == 4
+        assert foreign_dir.read_text() == foreign_file.read_text() == "data"
+    assert not ordinary_file.exists()
+
+
+def test_r01_04_keeps_nested_git_checkout_in_ignored_cache(sandbox):
+    repo, worktrees, _, worktree, git, _, _, _, _, run = sandbox
+    candidate = worktree(worktrees / "ticket42")
+    with (repo / ".git/info/exclude").open("a") as exclude:
+        exclude.write("\n.cache/\n")
+    nested = candidate / ".cache" / "checkout"
+    nested.mkdir(parents=True)
+    git("init", "-q", nested)
+    (nested / "local.txt").write_text("uncommitted")
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, candidate, "contains_retained_children")
+        assert result["eligible"] == []
+        assert (nested / ".git").is_dir()
+        assert (nested / "local.txt").read_text() == "uncommitted"
+
+
+def test_r01_05_protects_launchagent_pathstate_keys(sandbox):
+    _, _, evidence, _, _, _, _, options, _, run = sandbox
+    ready = evidence / "ticket42" / "accept-service" / "ready"
+    ready.parent.mkdir(parents=True)
+    ready.write_text("ready")
+    launchd = Path(options["launchd_dir"][0])
+    (launchd / "pathstate.plist").write_bytes(plistlib.dumps({"KeepAlive": {"PathState": {str(ready): True}}}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, ready.parent, "active_or_service_referenced")
+        assert ready.read_text() == "ready"
+
+
+def test_r01_06_protects_both_followup_fields(sandbox):
+    _, worktrees, evidence, worktree, _, _, _, _, _, run = sandbox
+    first, second = [worktree(worktrees / name) for name in ("first", "second")]
+    task = evidence / "ticket42"
+    task.mkdir()
+    (task / "STATE.json").write_text(json.dumps({
+        "issue": 42,
+        "registered_paths": [str(first), str(second)],
+        "pending_followup": {"worktree": str(first)},
+        "followup": {"worktree": str(second)},
+    }))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, first, "pending_followup")
+        retained(result, second, "pending_followup")
+        assert not result["eligible"]
+        assert first.is_dir() and second.is_dir()
+
+
+def test_r01_07_keeps_registered_worktree_for_url_only_followup(sandbox):
+    _, worktrees, evidence, worktree, _, _, _, _, _, run = sandbox
+    candidate = worktree(worktrees / "shared")
+    task = evidence / "ticket42"
+    copy = task / "accept-run"
+    copy.mkdir(parents=True)
+    (task / "STATE.json").write_text(json.dumps({
+        "issue": 42,
+        "worktree_path": str(candidate),
+        "pending_followup": "https://example.invalid/example/project/issues/99?target=/srv/other",
+    }))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, candidate, "pending_followup")
+        retained(result, copy, "pending_followup")
+        assert result["eligible"] == []
+        assert candidate.is_dir() and copy.is_dir()
+
+
+def test_r01_08_protects_bare_paths_with_sentence_punctuation(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    plain, literal = (task / "accept-run", task / "accept-literal,")
+    exact, stem = (task / "accept-exact!", task / "accept-exact")
+    for path in (plain, literal, exact, stem):
+        path.mkdir(parents=True)
+        (path / "result.txt").write_text("preserve the evidence")
+    issue.write_text(json.dumps({**json.loads(issue.read_text()),
+                                 "body": f"Keep {plain}.",
+                                 "comments": [{"body": f"Keep {literal}"}, {"body": f"Keep `{exact}`"}]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        for path in (plain, literal, exact):
+            retained(result, path, "issue_referenced_evidence")
+            assert (path / "result.txt").read_text() == "preserve the evidence"
+        assert result["eligible"] == [str(stem)]
+    assert not stem.exists()
+
+
+def test_r01_09_counts_nested_roots_once_and_removes_inside_out(sandbox):
+    _, _, evidence, _, _, _, _, _, _, run = sandbox
+    nested_root = evidence / "ticket42"
+    copy = nested_root / "accept42"
+    data = copy / "build" / "data"
+    data.parent.mkdir(parents=True)
+    data.write_bytes(b"123456789")
+    opts = ("--evidence-root", str(nested_root), "--no-writeback")
+    preview = run("--preview", *opts)
+    assert preview["eligible"] == [str(copy)]
+    assert preview["eligible_logical_bytes"] == 9
+    applied = run("--apply", *opts)
+    assert applied["status"] == "ok" and applied["errors"] == []
+    assert applied["reclaimed_logical_bytes"] == 9
+    assert applied["freed"] == [str(data.parent), str(copy)]
+    assert not copy.exists() and nested_root.is_dir()
+
+
+def test_r01_10_prunable_worktree_does_not_block_cleanup(sandbox):
+    _, worktrees, evidence, worktree, git, _, _, _, _, run = sandbox
+    missing = worktree(worktrees / "ticket42-stale")
+    moved = missing.with_name("relocated")
+    missing.rename(moved)
+    assert "prunable " in git("worktree", "list", "--porcelain")
+    copy = evidence / "ticket42" / "accept-clean"
+    copy.mkdir(parents=True)
+    (copy / "data").write_bytes(b"replaceable")
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, missing, "unregistered_worktree")
+        assert result["status"] == "ok"
+        assert moved.is_dir()
+    assert not copy.exists()
+    assert str(missing) in git("worktree", "list", "--porcelain")
+
+
+def test_r01_11_cleans_copy_siblings_in_owned_wrappers(sandbox):
+    _, _, evidence, worktree, _, _, _, _, _, run = sandbox
+    task = evidence / "ticket42"
+    wrapper = task / "accept-group"
+    merged = worktree(wrapper / "public")
+    copy = wrapper / "rerun-local"
+    copy.mkdir()
+    (copy / "data").write_text("replaceable")
+    evidence_worktree = worktree(task / "accept-evidence" / "public")
+    archive = evidence_worktree.with_name("accept-archive") / "export.tar.gz"
+    archive.parent.mkdir()
+    archive.write_text("keep archive")
+
+    preview = run("--preview")
+    assert preview["eligible"] == sorted(map(str, (wrapper, evidence_worktree)))
+    retained(preview, archive.parent, "sole_or_fixed_evidence")
+    applied = run("--apply", "--no-writeback")
+    assert set(applied["freed"]) == set(map(str, (merged, copy, wrapper, evidence_worktree)))
+    assert not wrapper.exists() and archive.read_text() == "keep archive"
+
+
+def test_r01_12_acceptance_run_is_a_disposable_copy(sandbox):
+    _, _, evidence, _, _, _, _, _, _, run = sandbox
+    task = evidence / "ticket42"
+    copy = task / "acceptance-run"
+    report = task / "acceptance-evidence" / "report.html"
+    copy.mkdir(parents=True)
+    report.parent.mkdir()
+    report.write_text("acceptance evidence")
+    (copy / "result.txt").write_text("replaceable")
+
+    preview = run("--preview")
+    assert preview["eligible"] == [str(copy)]
+    retained(preview, report.parent, "sole_or_fixed_evidence")
+    applied = run("--apply", "--no-writeback")
+    assert applied["freed"] == [str(copy)]
+    assert not copy.exists() and report.read_text() == "acceptance evidence"
+
+
+def test_r01_13_keeps_locked_worktree_and_unregistered_git_copy(sandbox):
+    _, worktrees, evidence, worktree, git, _, _, _, _, run = sandbox
+    locked = worktree(worktrees / "ticket42-locked")
+    git("worktree", "lock", locked)
+    copy = evidence / "ticket42" / "accept-run"
+    copy.mkdir(parents=True)
+    git("init", "-q", copy)
+    content = copy / "local.txt"
+    content.write_text("local Git checkout")
+
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, locked, "active_or_service_referenced")
+        retained(result, copy, "unregistered_worktree")
+        assert result["eligible"] == []
+        assert result["freed"] == []
+        assert str(locked) in git("worktree", "list", "--porcelain")
+        assert (copy / ".git").is_dir() and content.read_text() == "local Git checkout"

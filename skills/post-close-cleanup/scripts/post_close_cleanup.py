@@ -14,7 +14,7 @@ import sys
 
 CACHE_NAMES = {".venv", ".pytest_cache", "__pycache__", ".ruff_cache", ".mypy_cache", "node_modules",
                ".code-review-graph", ".cache"}
-COPY_NAME = re.compile(r"(?:accept(?:[-_.0-9].*|$)|rerun.*|test-run-.+|build|dist)")
+COPY_NAME = re.compile(r"(?:accept.*|rerun.*|test-run-.+|build|dist)")
 STATE_IDS = ("issue_number", "issue", "ticket_id", "task_id", "issue_url")
 PATH_LISTS = ("worktree_root", "evidence_root", "protected_path", "launchd_dir")
 STRING_KEYS = ("repo", "repo_root", "gh_bin", "host_label", "comment_footer")
@@ -101,15 +101,23 @@ def ticket_numbers(name, shorthand=False):
     return set(map(int, refs))
 
 def paths(value, embedded=True):
-    value = list(value.values()) if isinstance(value, dict) else value
+    value = [*value, *value.values()] if isinstance(value, dict) else value
     if isinstance(value, (list, tuple)):
         return {path for item in value for path in paths(item, embedded)}
     if not isinstance(value, str):
         return set()
-    tokens = [value] if value.startswith("/") else []
+    tokens = [value] if value.startswith("/") and not value.startswith("//") else []
     if embedded:
-        tokens += re.findall(r"""(?<![\w/])/(?:[^\s"'<>:;|,&)\]\x60]*)""", value)
-        tokens += re.findall(r"""["'\x60](/[^"'\x60\n]+)["'\x60]""", value)
+        value = re.sub(r"""[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>\x60]+""", "", value)
+        quoted = list(re.finditer(r"""(["'\x60])(/(?!/)[^"'\x60\n]+)\1""", value))
+        tokens.extend(match[2] for match in quoted)
+        quoted_starts = {match.start(2) for match in quoted}
+        bare = r"""(?<![\w/])/(?!/)[^\s"'<>:;|,&)\]\x60]*(?:[.,;:!?)]*(?=$|[\s"'\x60]))?"""
+        for match in re.finditer(bare, value):
+            tokens.append(match[0])
+            trimmed = match[0].rstrip(".,;:!?)")
+            if match.start() not in quoted_starts and trimmed not in ("", "/"):
+                tokens.append(trimmed)
     return {Path(os.path.normpath(token)) for token in tokens}
 
 def children(path):
@@ -135,12 +143,12 @@ def state_owners(state):
 def fail_walk(error):
     raise error
 
-def evidence_reason(path, worktree):
+def evidence_reason(path, worktree, issue):
     for directory, dirs, files in os.walk(path, onerror=fail_walk):
-        if worktree:
-            dirs[:] = [name for name in dirs if name not in CACHE_NAMES]
         if ".git" in dirs + files and not (worktree and Path(directory) == path):
             return "contains_retained_children"
+        if not worktree and any(ticket_numbers(name) - {issue} for name in dirs + files):
+            return "different_issue"
         if not worktree and any(name in {"STATE.json", "HANDOVER.md", "handoffs", "publication"}
                                 or re.search(r"(?i)(?:\.(?:html?|sqlite.*|db|tar.*|zst|zip|sha256)|-wal|-shm)$", name)
                                 for name in dirs + files):
@@ -175,10 +183,10 @@ class Cleanup:
         self.states = {p: state_at(p) for p in state_dirs.union(*self.worktree_parts.values())}
         self.pending = set()
         for entry, state in self.states.items():
-            followup = state.get("pending_followup") or state.get("followup")
-            if followup:
-                self.pending.update(target for path in paths(followup) or {entry} | state_paths(state)
-                                    for target in (path, path.resolve()))
+            for key in ("pending_followup", "followup"):
+                if followup := state.get(key):
+                    self.pending.update(target for path in paths(followup) or {entry} | state_paths(state)
+                                        for target in (path, path.resolve()))
         self.protected = {target for path in args.protected_path or [] for target in (path, path.resolve())}
 
     @staticmethod
@@ -204,7 +212,7 @@ class Cleanup:
                 return reason
 
     def ignored(self, path):
-        if path not in self.worktrees:
+        if path not in self.worktrees or not path.is_dir() or any(f.startswith("prunable") for f in self.worktrees[path]):
             return "unregistered_worktree", []
         if any(field.startswith("locked") for field in self.worktrees[path]):
             return "active_or_service_referenced", []
@@ -222,12 +230,15 @@ class Cleanup:
             return "unmerged_unique_commits", []
         return None, ignored
 
-    def check(self, path, cited):
+    def check(self, path, cited, issue):
         if reason := self.guard(path, cited):
             return reason, []
         worktree = self.is_worktree(path)
+        if not worktree and any(self.git(parent, "ls-files", "-z", "--", f":(literal){path.relative_to(parent)}")
+                                for parent in path.parents if parent in self.worktrees and parent.is_dir()):
+            return "protected_path", []
         reason, ignored = self.ignored(path) if worktree else (None, [])
-        return reason or evidence_reason(path, worktree), ignored
+        return reason or evidence_reason(path, worktree, issue), ignored
 
     def run(self, issue):
         args = self.args
@@ -240,21 +251,27 @@ class Cleanup:
         cited = self.references(paths([data.get("body") or "", *(body for body in bodies if not body.startswith(marker))]))
         kept, grouped, candidates = {}, {}, set()
         owners = {path: state_owners(state) for path, state in self.states.items()}
-        registered = {path for state_path, state in self.states.items() if owners[state_path] == {issue}
-                      for path in state_paths(state)}
+        registered_owners = {}
+        for state_path, state in self.states.items():
+            for path in state_paths(state):
+                for target in {path, path.resolve()}:
+                    registered_owners.setdefault(target, set()).update(owners[state_path])
         wrappers = {part for parts in self.worktree_parts.values() for part in parts[1:] if not self.is_worktree(part)}
         for path, parts in self.worktree_parts.items():
             branch = next((f[7:] for f in self.worktrees[path] if f.startswith("branch ")), "")
             nums = ticket_numbers(branch, shorthand=True).union(
                 *(ticket_numbers(part.name, shorthand=True) | owners.get(part, set()) for part in parts or (path,)))
-            if issue in nums or path in registered:
+            nums.update(registered_owners.get(path, ()))
+            if issue in nums:
                 if nums - {issue}:
                     kept[path] = "different_issue"
                 else:
                     candidates.add(path)
         for entry in sorted(self.entries.keys() | wrappers, key=lambda p: (len(p.parts), p)):
-            if entry in self.entries and (owners[entry] or ticket_numbers(entry.name, shorthand=True)) != {issue}:
-                continue
+            if entry in self.entries:
+                nums = owners[entry] or ticket_numbers(entry.name, shorthand=True)
+                if (nums | registered_owners.get(entry, set())) != {issue}:
+                    continue
             if entry not in self.entries and (entry.parent not in grouped or entry in kept):
                 continue
             if entry.is_symlink() or self.is_worktree(entry):
@@ -262,23 +279,26 @@ class Cleanup:
                 continue
             grouped[entry] = self.entries[entry] if entry in self.entries else children(entry)
             for child in grouped[entry]:
-                if (owners.get(child, set()) | ticket_numbers(child.name, shorthand=True)) - {issue}:
+                nums = ticket_numbers(child.name, shorthand=True) | owners.get(child, set())
+                if (nums | registered_owners.get(child, set())) - {issue}:
                     kept[child] = "different_issue"
                 elif child not in wrappers and child not in self.worktrees:
                     copy = (child.is_symlink() or child.is_dir()) and (child.name in CACHE_NAMES or COPY_NAME.fullmatch(child.name))
-                    if entry in self.entries and (copy or self.is_worktree(child)):
+                    if copy or self.is_worktree(child):
                         candidates.add(child)
                     else:
                         kept[child] = ("sole_or_fixed_evidence" if child.name in {"publication", "handoffs"}
                                        else "contains_retained_children")
-        checks = ((path, self.check(path, cited)[0]) for path in sorted(candidates - kept.keys()))
+        candidates -= grouped.keys()
+        checks = ((path, self.check(path, cited, issue)[0]) for path in sorted(candidates - kept.keys()))
         kept.update((path, reason) for path, reason in checks if reason)
         eligible = candidates - kept.keys()
+        eligible = {path for path in eligible if eligible.isdisjoint(path.parents)}
         containers = set()
         for path in sorted(grouped, key=lambda p: (-len(p.parts), p)):
-            if path.is_dir() and all(c in eligible or c in containers for c in grouped[path]) and not self.guard(path, cited):
+            if path not in kept and all(c in eligible or c in containers for c in grouped[path]) and path.is_dir() and not self.guard(path, cited):
                 containers.add(path)
-        kept.update(dict.fromkeys(grouped.keys() - containers, "contains_retained_children"))
+        kept.update(dict.fromkeys(grouped.keys() - containers - kept.keys(), "contains_retained_children"))
         freed, errors = [], []
         apply = args.apply and data["state"] == "CLOSED"
         if args.apply and not apply:
@@ -291,7 +311,7 @@ class Cleanup:
             before = filesystem_free(self.repo)
             for path in sorted(eligible) + sorted(containers, key=lambda p: (-len(p.parts), p)):
                 try:
-                    reason, ignored = (self.guard(path, cited), []) if path in containers else self.check(path, cited)
+                    reason, ignored = (self.guard(path, cited), []) if path in containers else self.check(path, cited, issue)
                     if reason:
                         raise ValueError(reason)
                     if path in containers:
