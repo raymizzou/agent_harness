@@ -690,3 +690,114 @@ def test_r02_05_nested_roots_keep_safe_recursive_copy_cleanup(sandbox):
     applied = run("--apply", "--no-writeback", *nested_opts)
     assert applied["freed"] == [str(copy)] and not copy.exists()
     assert issue.is_file()
+
+
+def test_r03_01_foreign_acceptance_children_stay_protected(sandbox):
+    _, _, evidence, _, _, _, _, _, _, run = sandbox
+    task = evidence / "ticket42"
+    copy = task / "accept42"
+    foreign = copy / "accept573" / "result.txt"
+    ordinary = task / "accept42-ordinary" / "test-run-1" / "result.txt"
+    for path in (foreign, ordinary):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"123456789")
+    single = run("--preview")
+    retained(single, copy, "different_issue")
+    assert single["eligible_logical_bytes"] == 9
+    nested = ("--evidence-root", str(task))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback", *nested)
+        retained(result, foreign.parent, "different_issue")
+        retained(result, copy, "contains_retained_children")
+        assert result["eligible_logical_bytes"] == 9
+        assert foreign.read_bytes() == b"123456789"
+    assert not ordinary.exists()
+
+
+@pytest.mark.parametrize("root_name", ["ticket99", "work2"])
+def test_r03_02_state_inherits_only_explicit_ticket_tags_from_scan_root(sandbox, root_name):
+    _, worktrees, evidence, worktree, git, _, _, options, _, run = sandbox
+    shared = worktree(worktrees / "shared")
+    local_root, other_root = evidence / "current", evidence / root_name
+    local_state, other_state = local_root / "ticket42" / "STATE.json", other_root / "handoffs" / "STATE.json"
+    for state in (local_state, other_state):
+        state.parent.mkdir(parents=True)
+        data = {"registered_paths": [str(shared)]}
+        if state == local_state:
+            data["issue_number"] = 42
+        state.write_text(json.dumps(data))
+    opts = {**options, "evidence_root": [str(local_root), str(other_root)]}
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback", options=opts)
+        if root_name == "ticket99":
+            retained(result, shared, "different_issue")
+            assert not result["eligible"]
+        else:
+            assert result["eligible"] == [str(shared)]
+    assert (str(shared) in git("worktree", "list", "--porcelain")) == (root_name == "ticket99")
+
+
+def test_r03_03_separates_adjacent_file_uris_without_losing_internal_brackets(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    first, second, third, fourth, bracketed = [task / name for name in (
+        "accept-a", "accept-b", "accept-c", "accept-d", "accept-交付（定稿）",
+    )]
+    folders = (first, second, third, fourth, bracketed)
+    for directory in folders:
+        directory.mkdir(parents=True)
+        (directory / "result.txt").write_text("evidence")
+    issue.write_text(json.dumps({**json.loads(issue.read_text()),
+                                 "body": f"请保留 {first.as_uri()}、{second.as_uri()}。",
+                                 "comments": [{"body": f"Keep {third.as_uri()},{fourth.as_uri()}."},
+                                              {"body": f"请保留 file://{bracketed / 'result.txt'}。"}]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        for directory in folders:
+            retained(result, directory, "issue_referenced_evidence")
+            assert (directory / "result.txt").read_text() == "evidence"
+        assert result["eligible"] == []
+
+
+def test_r03_04_bare_paths_keep_internal_brackets_and_literal_commas(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    file_ref, dir_ref, wrapped, literal, clean = [task / name for name in (
+        "accept-交付（定稿）", "accept-复核【定稿】", "accept-notes", "accept-with,comma", "accept-clean",
+    )]
+    for path in (file_ref, dir_ref, wrapped, literal, clean):
+        path.mkdir(parents=True)
+        (path / "result.txt").write_text("evidence")
+    issue.write_text(json.dumps({**json.loads(issue.read_text()),
+                                 "body": f"请保留 {file_ref / 'result.txt'}",
+                                 "comments": [{"body": f"请保留 {dir_ref}。"},
+                                              {"body": f"（请保留 {wrapped}）。"},
+                                              {"body": f"Keep {literal}"}]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        for path in (file_ref, dir_ref, wrapped, literal):
+            retained(result, path, "issue_referenced_evidence")
+            assert (path / "result.txt").read_text() == "evidence"
+        assert result["eligible"] == [str(clean)]
+    assert not clean.exists()
+
+
+def test_r03_05_foreign_registered_directory_protects_its_worktree(sandbox):
+    _, _, evidence, worktree, git, _, _, _, _, run = sandbox
+    task = evidence / "ticket42"
+    wrapper = task / "accept-group"
+    public = worktree(wrapper / "public")
+    clean = task / "accept-clean"
+    clean.mkdir()
+    (clean / "result.txt").write_bytes(b"123456789")
+    state = evidence / "ticket99" / "STATE.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"issue_number": 99,
+                                 "registered_paths": [str(wrapper), str(evidence), str(evidence.parent), "/"]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, wrapper, "different_issue")
+        retained(result, public, "different_issue")
+        assert result["eligible"] == [str(clean)]
+        assert str(public) in git("worktree", "list", "--porcelain")
+    assert public.is_dir() and not clean.exists()

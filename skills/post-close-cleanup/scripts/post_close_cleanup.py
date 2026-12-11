@@ -20,7 +20,9 @@ STATE_IDS = ("issue_number", "issue", "ticket_id", "task_id", "issue_url")
 PATH_LISTS = ("worktree_root", "evidence_root", "protected_path", "launchd_dir")
 STRING_KEYS = ("repo", "repo_root", "gh_bin", "host_label", "comment_footer")
 ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
-FULLWIDTH = "。，、；：！？（）《》【】「」『』〔〕［］｛｝…"
+SEP = "，、；。！？"
+CLOSE = ")]）》】」』〕］｝"
+PROSE_TAIL = ".,;:!?：…" + SEP
 
 def command(*argv, input=None):
     return subprocess.check_output(argv, text=True, input=input)
@@ -102,6 +104,10 @@ def ticket_numbers(name, shorthand=False):
         refs += re.findall(r"(?:^|[-_./])(?:[A-Za-z]+[-_]?)?([1-9]\d*)(?=$|[-_./])", name)
     return set(map(int, refs))
 
+def unquoted_paths(path):
+    return (p for p in (path, path.rstrip(PROSE_TAIL), path.rstrip(PROSE_TAIL + CLOSE))
+            if p.startswith("/") and not p.startswith("//") and p != "/")
+
 def paths(value, embedded=True):
     value = [*value, *value.values()] if isinstance(value, dict) else value
     if isinstance(value, (list, tuple)):
@@ -111,23 +117,21 @@ def paths(value, embedded=True):
     tokens = [value] if value.startswith("/") and not value.startswith("//") else []
     if embedded:
         scheme = r"[A-Za-z][A-Za-z0-9+.-]*://"
-        urls = rf"""(["'\x60])({scheme}[^"'\x60\n]+)\1|({scheme}[^\s"'<>\x60]+)"""
-        for match in re.finditer(urls, value):
-            if local := re.match(r"(?i)file://(?:localhost)?(/(?!/)[^?#]*)", match[2] or match[3]):
-                tokens.append(unquote(local[1]))
-                if not match[2]:
-                    tokens.append(unquote(re.split(f"[{FULLWIDTH}]", local[1], maxsplit=1)[0].rstrip(".,;:!?)")))
-        value = re.sub(urls, " ", value)
-        quoted = list(re.finditer(r"""(["'\x60])(/(?!/)[^"'\x60\n]+)\1""", value))
-        tokens.extend(match[2] for match in quoted)
-        quoted_starts = {match.start(2) for match in quoted}
-        bare = rf"""(?<![\w/])/(?!/)[^\s"'<>:;|,&)\]\x60{FULLWIDTH}]*(?:[.,;:!?){FULLWIDTH}]*(?=$|[\s"'\x60]))?"""
-        for match in re.finditer(bare, value):
-            if match.start() not in quoted_starts:
-                trimmed = match[0].rstrip(".,;:!?)" + FULLWIDTH)
-                tokens.extend((match[0],) if trimmed == "/" else (match[0], trimmed))
-            elif value[match.end():match.end() + 1] == ":":
-                tokens.append(match[0])
+        boundary = rf"(?!(?<![\w+./?&=:-]){scheme})"
+        url = rf"""{scheme}(?:(?![,;](?=\s|{scheme})){boundary}[^\s"'<>\x60{SEP}])+"""
+        bare = rf"""(?<![\w/])/(?!/)(?:{boundary}[^\s"'<>|&\x60])*"""
+        lexer = rf"""(["'\x60])((?:{scheme}|/(?!/))[^"'\x60\n]*)\1|({url})|({bare})"""
+        for match in re.finditer(lexer, value):
+            quoted, uri, path = match[2], match[3], match[4]
+            if path:
+                segments = (path, *re.split(f"[,;:：{SEP}]", path))
+                tokens.extend(p for segment in segments for p in unquoted_paths(segment))
+            elif quoted and quoted.startswith("/"):
+                tokens.append(quoted)
+                if value[:match.start()].endswith("PATH="):
+                    tokens.extend(p for p in quoted.split(":") if p.startswith("/"))
+            elif local := re.match(r"(?i)file://(?:localhost)?(/(?!/)[^?#]*)", quoted or uri):
+                tokens.extend(map(unquote, (local[1],) if quoted else unquoted_paths(local[1])))
     return {Path(os.path.normpath(token)) for token in tokens}
 
 def children(path):
@@ -160,7 +164,9 @@ def evidence_reason(path, worktree, issue):
     for directory, dirs, files in os.walk(path, onerror=fail_walk):
         if ".git" in dirs + files and not (worktree and Path(directory) == path):
             return "contains_retained_children"
-        if not worktree and any(ticket_numbers(name) - {issue} for name in dirs + files):
+        if not worktree and (any(ticket_numbers(name) - {issue} for name in dirs + files)
+                             or any(re.match(r"accept[1-9]\d*(?=$|[-_.])", name)
+                                    and ticket_numbers(name, shorthand=True) - {issue} for name in dirs)):
             return "different_issue"
         if not worktree and any(name in {"STATE.json", "HANDOVER.md", "handoffs", "publication"}
                                 or re.search(r"(?i)(?:\.(?:html?|sqlite.*|db|tar.*|zst|zip|sha256)|-wal|-shm)$", name)
@@ -192,7 +198,7 @@ class Cleanup:
                         for root in self.scan_roots for entry in children(root)}
         self.worktree_parts = {path: [part for part in (path, *path.parents) if self.scan_roots.intersection(part.parents)]
                                for path in self.worktrees.keys() - self.anchors if path == path.resolve()}
-        state_dirs = {p for entry, nested in self.entries.items() for p in (entry, *nested)}
+        state_dirs = self.scan_roots | {p for entry, nested in self.entries.items() for p in (entry, *nested)}
         self.states = {p: state_at(p) for p in state_dirs.union(*self.worktree_parts.values())}
         self.pending = set()
         for entry, state in self.states.items():
@@ -220,10 +226,10 @@ class Cleanup:
         if any(anchor.is_relative_to(path) for anchor in self.anchors):
             return "protected_path"
         for reason, references in (("active_or_service_referenced", self.active), ("protected_path", self.protected),
-                                   ("pending_followup", self.pending), ("issue_referenced_evidence", cited)):
+                                   ("pending_followup", self.pending), ("issue_referenced_evidence", cited),
+                                   ("different_issue", foreign)):
             if any(path.is_relative_to(ref) or ref.is_relative_to(path) for ref in references):
                 return reason
-        return "different_issue" if any(target.is_relative_to(path) for target in foreign) else None
 
     def ignored(self, path):
         if path not in self.worktrees or not path.is_dir() or any(f.startswith("prunable") for f in self.worktrees[path]):
@@ -267,12 +273,12 @@ class Cleanup:
         owners = {path: state_owners(state) for path, state in self.states.items()}
         registered_owners = {}
         for state_path, registered in ((p, state_paths(s)) for p, s in self.states.items() if s):
-            nums = owners[state_path] or {num for part in (state_path, *state_path.parents)
-                                          if self.scan_roots.intersection(part.parents)
-                                          for num in ticket_numbers(part.name, shorthand=True)}
+            root = next((p for p in (state_path, *state_path.parents) if p in self.scan_roots), state_path)
+            nums = owners[state_path] or {num for part in state_path.relative_to(root).parts
+                                          for num in ticket_numbers(part, shorthand=True)} or ticket_numbers(root.name)
             for target in {p for path in registered for p in (path, path.resolve())}:
                 registered_owners.setdefault(target, set()).update(nums)
-        foreign = {target for target, nums in registered_owners.items() if nums - {issue}}
+        foreign = self.references({target for target, nums in registered_owners.items() if nums - {issue}})
         wrappers = {part for parts in self.worktree_parts.values() for part in parts[1:] if not self.is_worktree(part)}
         for path, parts in self.worktree_parts.items():
             branch = next((f[7:] for f in self.worktrees[path] if f.startswith("branch ")), "")
@@ -294,14 +300,18 @@ class Cleanup:
                 candidates.add(entry)
                 continue
             nested = self.entries[entry] if entry in self.entries else children(entry)
-            if entry in candidates and (not all(is_copy(c) and not c.is_symlink()
-                                               and not ticket_numbers(c.name, shorthand=True) - {issue} for c in nested)
-                                        or self.check(entry, cited, issue, foreign)[0]):
+            child_owners = {c: ticket_numbers(c.name, shorthand=not re.fullmatch(r"test-run-\d+", c.name))
+                            | owners.get(c, set()) | registered_owners.get(c, set()) for c in nested}
+            must_group = any(nums - {issue} or child in wrappers or child in self.worktrees
+                             for child, nums in child_owners.items())
+            if entry in candidates and not must_group and (not all(is_copy(c) and not c.is_symlink() for c in nested)
+                                                            or self.check(entry, cited, issue, foreign)[0]):
                 continue
+            if entry in candidates and must_group and (reason := self.guard(entry, cited, foreign)):
+                kept[entry] = reason
             grouped[entry] = nested
-            for child in grouped[entry]:
-                nums = ticket_numbers(child.name, shorthand=True) | owners.get(child, set())
-                if (nums | registered_owners.get(child, set())) - {issue}:
+            for child, nums in child_owners.items():
+                if nums - {issue}:
                     kept[child] = "different_issue"
                 elif child not in wrappers and child not in self.worktrees:
                     if is_copy(child) or self.is_worktree(child):
