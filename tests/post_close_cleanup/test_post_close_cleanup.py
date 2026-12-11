@@ -558,3 +558,135 @@ def test_r01_13_keeps_locked_worktree_and_unregistered_git_copy(sandbox):
         assert result["freed"] == []
         assert str(locked) in git("worktree", "list", "--porcelain")
         assert (copy / ".git").is_dir() and content.read_text() == "local Git checkout"
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_r02_01_shared_registration_in_state_without_issue_number(sandbox, nested):
+    _, worktrees, evidence, worktree, git, _, _, _, _, run = sandbox
+    shared = worktree(worktrees / "shared")
+    current, foreign = evidence / "ticket42", evidence / "ticket99"
+    if nested:
+        foreign /= "handoffs"
+    current.mkdir()
+    foreign.mkdir(parents=True)
+    state = {"registered_paths": [str(shared)]}
+    (current / "STATE.json").write_text(json.dumps({**state, "issue_number": 42}))
+    (foreign / "STATE.json").write_text(json.dumps(state))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, shared, "different_issue")
+        assert not result["eligible"]
+        assert str(shared) in git("worktree", "list", "--porcelain")
+
+
+def test_r02_02_copy_preserves_dot_prefixed_explicit_ticket_tag(sandbox):
+    _, _, evidence, _, _, _, _, _, _, run = sandbox
+    task = evidence / "ticket42"
+    copy = task / "accept-run"
+    foreign = copy / "build.issue99" / "result.txt"
+    ordinary = task / "accept-clean" / "test-run-1" / "part-2.txt"
+    for path in (foreign, ordinary):
+        path.parent.mkdir(parents=True)
+        path.write_text("data")
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        retained(result, copy, "different_issue")
+        assert result["eligible_logical_bytes"] == 4
+        assert foreign.read_text() == "data"
+    assert not ordinary.exists()
+
+
+def test_r02_03_chinese_punctuation_delimits_paths_without_spaces(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    endpoint, clause, exact, stem = [task / name for name in (
+        "accept-end", "accept-clause", "accept-literal，归档", "accept-literal",
+    )]
+    for path in (endpoint, clause, exact, stem):
+        path.mkdir(parents=True)
+        (path / "result.txt").write_text("data")
+    issue.write_text(json.dumps({**json.loads(issue.read_text()),
+                                 "body": f"请保留 {endpoint}。",
+                                 "comments": [{"body": f"请保留 {clause}，稍后复查，并保留 `{exact}`。"}]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        assert result["eligible"] == [str(stem)]
+        for path in (endpoint, clause, exact):
+            retained(result, path, "issue_referenced_evidence")
+            assert (path / "result.txt").read_text() == "data"
+    assert not stem.exists()
+
+
+def test_r02_04_file_uris_protect_local_paths_and_ignore_remote_hosts(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    plain, local, quoted, linked, remote = [task / name for name in (
+        "accept-plain", "accept-local", "accept-quoted space", "accept-linked", "accept-remote",
+    )]
+    for path in (plain, local, quoted, linked, remote):
+        path.mkdir(parents=True)
+        (path / "result.txt").write_text("data")
+    localhost = quoted.as_uri().replace("file://", "file://localhost", 1)
+    remote_link = "file://otherhost" + remote.as_posix()
+    issue.write_text(json.dumps({**json.loads(issue.read_text()),
+                                 "body": f"保留 {local.as_uri()}，稍后复查",
+                                 "comments": [{"body": f"Keep {plain.as_uri()}. and \"{localhost}\""},
+                                              {"body": f"[Evidence]({linked.as_uri()}) and {remote_link}"}]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        assert result["eligible"] == [str(remote)]
+        for path in (plain, local, quoted, linked):
+            retained(result, path, "issue_referenced_evidence")
+            assert (path / "result.txt").read_text() == "data"
+    assert not remote.exists()
+
+
+@pytest.mark.parametrize("foreign_registration", [False, True])
+def test_r02_05_nested_roots_keep_direct_copy_contents_in_the_plan(sandbox, foreign_registration):
+    _, _, evidence, _, _, _, _, _, _, run = sandbox
+    nested_root = evidence / "ticket42"
+    copy = nested_root / "accept42"
+    data = copy / "result.txt"
+    data.parent.mkdir(parents=True)
+    data.write_bytes(b"123456789")
+    (nested_root / "HANDOVER.md").write_text("keep the issue directory")
+    if foreign_registration:
+        foreign = evidence / "ticket99"
+        foreign.mkdir()
+        (foreign / "STATE.json").write_text(json.dumps({"registered_paths": [str(data)], "issue_number": 99}))
+    nested_opts = ("--evidence-root", str(nested_root))
+    for opts in ((), nested_opts):
+        result = run("--preview", *opts)
+        if foreign_registration:
+            assert result["eligible_logical_bytes"] == 0
+            retained(result, copy, "different_issue")
+        else:
+            assert result["eligible_logical_bytes"] == 9
+            assert result["eligible"] == [str(copy)]
+
+    applied = run("--apply", "--no-writeback", *nested_opts)
+    assert applied["status"] == "ok" and applied["errors"] == []
+    if foreign_registration:
+        retained(applied, copy, "different_issue")
+        assert not applied["freed"] and data.read_bytes() == b"123456789"
+    else:
+        assert applied["freed"] == [str(copy)] and not copy.exists()
+    assert nested_root.is_dir()
+
+
+def test_r02_05_nested_roots_keep_safe_recursive_copy_cleanup(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    nested_root = evidence / "ticket42"
+    copy = nested_root / "accept42"
+    data = copy / "test-run-1" / "result.txt"
+    data.parent.mkdir(parents=True)
+    data.write_bytes(b"123456789")
+    (nested_root / "HANDOVER.md").write_text("keep the issue directory")
+    (copy / "build").symlink_to(issue.parent, target_is_directory=True)
+    nested_opts = ("--evidence-root", str(nested_root))
+    previews = [run("--preview", *opts) for opts in ((), nested_opts)]
+    assert all(plan["eligible"] == [str(copy)] for plan in previews)
+    assert previews[0]["eligible_logical_bytes"] == previews[1]["eligible_logical_bytes"]
+    applied = run("--apply", "--no-writeback", *nested_opts)
+    assert applied["freed"] == [str(copy)] and not copy.exists()
+    assert issue.is_file()
