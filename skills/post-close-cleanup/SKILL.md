@@ -1,6 +1,6 @@
 ---
 name: post-close-cleanup
-description: Prompt the user at ticket close time with a read-only preview of reclaimable git worktrees and temporary copies for that ticket, then clean up and record the reclaimed space only after explicit user confirmation in chat. Use when the user says an issue or ticket can be closed ("可以关闭这个 ticket 了", "关单吧", "close this issue") or asks to clean up local artifacts for a closed ticket.
+description: Prompt the user at ticket close time with a read-only preview of reclaimable git worktrees and temporary copies for that ticket, then clean up and record the reclaimed space only after explicit user confirmation in chat. Use when the user says an issue or ticket can be closed ("可以关闭这个 ticket 了", "关单吧", "close this issue") or asks to preview or clean up local worktrees and temporary directories for a ticket.
 ---
 
 # post-close-cleanup：关单时顺手清理本票遗留目录
@@ -33,11 +33,11 @@ description: Prompt the user at ticket close time with a read-only preview of re
 
 用户说“不用”或未明确确认时，保持原状结束。用户明确确认后，按顺序执行：
 
-1. **核实工单已关闭**：确认目标工单在跟踪系统中已处于 `CLOSED` 状态（如 `gh issue view <N> --json state`）。若用户刚指示关单但尚未执行，先完成关单；若工单仍为 `OPEN` 且未获准关单，停止清理并告知用户。
+1. **实时核实工单仍为已关闭**：动手删除前，重新查询确认目标工单当前处于 `CLOSED` 状态（如 `gh issue view <N> --json state`）。若用户刚指示关单但尚未执行，先完成关单；若发现工单实际仍为 `OPEN`（例如关单失败或等待确认期间被重新打开），立即停止清理并提醒用户，不要执行删除。
 2. **仅清理刚才确认过的路径**：
    - **注册的 Git worktree**：执行前再次确认无新增未提交改动。若目录内仅有已知可重建的 gitignored 缓存（如 `.venv`、`__pycache__`、`.pytest_cache`、`node_modules` 等）阻碍移除，可先移除该缓存（**遇到软链只解绑软链本身，绝不触碰软链指向的外部目标**），再用**不带 `--force`** 的 `git worktree remove <path>` 移除工作树；**不删除 Git 分支**。若外层只剩本票空的临时包装目录，用 `rmdir` 收掉空目录。
    - **非 worktree 的纯临时副本/缓存目录**：确认内部不含 `.git` 子仓库及保留证据后移除；同样只解绑软链本身，不跟随删除外部目标。
    - 若某一项清理报错或状态发生变化，跳过该项保留现场并如实报告，**不用 `--force` 强删**。
 3. **记录回收结果**：
    - 记录清理前后的磁盘可用空间变化（如 `df -h`），在对话中用两三行汇报实际移除项与释放空间。
-   - 除非用户要求不写回工单，否则在原工单下留存**一条**简短的本机清理记录评论（同一台机器重复清理同一工单时，优先更新原评论而不刷屏），包含：主机标识、时间、释放的逻辑体积与磁盘可用空间变化、已移除路径，以及本票保留未删的路径与原因。
+   - 除非用户要求不写回工单，否则在原工单下留存**一条**简短的本机清理记录评论（同一台机器重复清理同一工单时，优先更新原评论而不刷屏），包含：主机标识、时间、释放的逻辑体积与磁盘可用空间变化、已移除路径，以及本票保留未删的路径与原因（公开仓库只写相对目录名或工作树名，不暴露本机用户名与完整家目录路径）。
