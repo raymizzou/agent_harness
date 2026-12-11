@@ -117,7 +117,7 @@ def paths(value, embedded=True):
     tokens = [value] if value.startswith("/") and not value.startswith("//") else []
     if embedded:
         scheme = r"[A-Za-z][A-Za-z0-9+.-]*://"
-        boundary = rf"(?!(?<![\w+./?&=:-]){scheme})"
+        boundary = rf"(?!\]\(|(?<![\w+./?&=:-]){scheme})"
         url = rf"""{scheme}(?:(?![,;](?=\s|{scheme})){boundary}[^\s"'<>\x60{SEP}])+"""
         bare = rf"""(?<![\w/])/(?!/)(?:{boundary}[^\s"'<>|&\x60])*"""
         markdown = rf"""\]\(\s*((?:{scheme}|/(?!/))(?:\([^()\s"'\x60]*\)|[^()\s"'\x60])+?)\s*\)"""
@@ -276,13 +276,12 @@ class Cleanup:
         owners = {path: state_owners(state) for path, state in self.states.items()}
         registered_owners = {}
         for state_path, registered in ((p, state_paths(s)) for p, s in self.states.items() if s):
-            nums = owners[state_path]
-            for root in (p for p in (state_path, *state_path.parents) if p in self.scan_roots):
-                if nums:
-                    break
-                nums = {num for part in state_path.relative_to(root).parts
-                        for num in ticket_numbers(part, shorthand=True)} or ticket_numbers(root.name)
-            for target in {p for path in registered for p in (path, path.resolve())}:
+            nums = owners[state_path] or {
+                num for directory in (state_path, *state_path.parents)
+                if any(directory.is_relative_to(root) for root in self.scan_roots)
+                for num in ticket_numbers(directory.name, shorthand=directory not in self.scan_roots)
+            }
+            for target in self.references(registered):
                 registered_owners.setdefault(target, set()).update(nums)
         foreign = self.references({target for target, nums in registered_owners.items() if nums - {issue}})
         wrappers = {part for parts in self.worktree_parts.values() for part in parts[1:] if not self.is_worktree(part)}

@@ -885,3 +885,78 @@ def test_r04_04_regular_numeric_file_names_do_not_claim_ticket_ownership(sandbox
         assert result["eligible_logical_bytes"] == 9
         assert foreign.read_bytes() == b"123456789"
     assert result["freed"] == [str(ordinary.parent)] and not ordinary.exists()
+
+
+def test_r05_01_generic_scan_root_never_claims_registered_worktree(sandbox):
+    _, worktrees, evidence, worktree, git, _, issue, options, _, run = sandbox
+    shared = worktree(worktrees / "shared")
+    inner = evidence / "work2"
+    state = inner / "handoffs" / "STATE.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"registered_paths": [str(shared)]}))
+    issue.write_text(json.dumps({**json.loads(issue.read_text()), "number": 2}))
+    for roots in ([inner], [evidence, inner]):
+        opts = {**options, "evidence_root": list(map(str, roots))}
+        for mode in ("--preview", "--apply"):
+            result = run(mode, "--no-writeback", issue_number=2, options=opts)
+            assert result["eligible"] == result["freed"] == []
+            assert str(shared) in git("worktree", "list", "--porcelain")
+
+
+def test_r05_01_explicit_root_and_shorthand_child_keep_mixed_registration(sandbox):
+    _, worktrees, evidence, worktree, git, _, _, options, _, run = sandbox
+    shared = worktree(worktrees / "shared")
+    foreign = evidence / "ticket99"
+    current = foreign / "accept42"
+    handoffs = current / "handoffs"
+    handoffs.mkdir(parents=True)
+    (handoffs / "STATE.json").write_text(json.dumps({"registered_paths": [str(shared)]}))
+    opts = {**options, "evidence_root": list(map(str, (evidence, foreign, handoffs)))}
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback", options=opts)
+        retained(result, shared, "different_issue")
+        assert result["eligible"] == []
+        assert str(shared) in git("worktree", "list", "--porcelain")
+
+
+def test_r05_02_broad_registrations_do_not_claim_unrelated_worktrees(sandbox):
+    repo, _, evidence, worktree, git, _, _, options, _, run = sandbox
+    projects = repo.parent
+    scratch = worktree(repo / ".worktrees" / "scratch")
+    assigned = worktree(repo / ".worktrees" / "assigned")
+    task = evidence / "ticket42"
+    task.mkdir()
+    (task / "STATE.json").write_text(json.dumps({
+        "issue_number": 42, "registered_paths": [str(repo), str(projects), "/", str(assigned)],
+    }))
+    opts = {**options, "worktree_root": [str(projects)]}
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback", options=opts)
+        assert result["eligible"] == [str(assigned)]
+        assert str(scratch) in git("worktree", "list", "--porcelain")
+        assert (scratch / ".gitignore").is_file()
+    assert result["freed"] == [str(assigned)] and not assigned.exists()
+
+
+def test_r05_03_markdown_labels_containing_paths_do_not_hide_targets(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    first, second, repeated, uri, local, quoted = [task / name for name in (
+        "accept-a", "accept-b", "accept-c", "accept-d", "accept-e", "accept-quoted](literal",
+    )]
+    folders = (first, second, repeated, uri, local, quoted)
+    for path in folders:
+        path.mkdir(parents=True)
+        (path / "result.txt").write_text("evidence")
+    issue.write_text(json.dumps({**json.loads(issue.read_text()),
+                                 "body": f"[初验]({first})、[/other/path]({second})",
+                                 "comments": [{"body": f"[{repeated}]({repeated})"},
+                                              {"body": f"[file:///old]({uri.as_uri()})"},
+                                              {"body": f"[file:///old]({local})"},
+                                              {"body": f"Keep `{quoted}`"}]}))
+    for mode in ("--preview", "--apply"):
+        result = run(mode, "--no-writeback")
+        for path in folders:
+            retained(result, path, "issue_referenced_evidence")
+            assert (path / "result.txt").read_text() == "evidence"
+        assert result["eligible"] == result["freed"] == []
