@@ -1,0 +1,322 @@
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SKILL = ROOT / "skills/post-close-cleanup"
+SCRIPT = SKILL / "scripts/post_close_cleanup.py"
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo, worktrees, evidence, launch = (
+        tmp_path / name for name in ("repo", "worktrees", "evidence", "LaunchAgents")
+    )
+    for directory in (repo, worktrees, evidence, launch):
+        directory.mkdir()
+
+    def git(*args, cwd=repo):
+        return subprocess.check_output(["git", "-C", cwd, *args], text=True).strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Example")
+    git("config", "user.email", "example@example.invalid")
+    (repo / ".gitignore").write_text(".venv\n*.sqlite3\n")
+    git("add", ".gitignore")
+    git("commit", "-qm", "initial")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def worktree(path):
+        git("worktree", "add", "-q", "--detach", path, "main")
+        return path
+
+    def plist(*values):
+        (launch / "example.plist").write_bytes(plistlib.dumps({"ProgramArguments": values}))
+
+    issue = tmp_path / "issue.json"
+    issue.write_text(json.dumps(dict(number=42, state="CLOSED", title="Example",
+                                     body="", comments=[], url="https://example.invalid/42")))
+    gh = tmp_path / "gh"
+    gh.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+with (root / 'gh.log').open('a') as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+if sys.argv[1:3] == ['issue', 'view']:
+    print((root / 'issue.json').read_text())
+    raise SystemExit
+if sys.argv[1] == 'api':
+    saved = root / 'comment.json'
+    existing = json.loads(saved.read_text()) if saved.exists() else None
+    if '--paginate' in sys.argv:
+        assert sys.argv[2].endswith('/issues/42/comments')
+        assert '--slurp' in sys.argv
+        issue = json.loads((root / 'issue.json').read_text())
+        body = 'Another comment' if issue.get('body') is not None else None
+        print(json.dumps([[dict(id=7, body=body)], [existing] if existing else []]))
+        raise SystemExit
+    if (root / 'fail-write').exists():
+        raise SystemExit(1)
+    method = sys.argv[sys.argv.index('-X') + 1]
+    assert (method, existing is None) in [('POST', True), ('PATCH', False)]
+    assert sys.argv[2].endswith('/issues/42/comments' if method == 'POST' else '/issues/comments/9')
+    comment = dict(id=9, body=json.load(sys.stdin)['body'],
+                   html_url='https://example.invalid/42#issuecomment-9')
+    saved.write_text(json.dumps(comment))
+    print(json.dumps(comment))
+    raise SystemExit
+raise SystemExit(1)
+""")
+    gh.chmod(0o755)
+    options = dict(repo="example/project", repo_root=str(repo), worktree_root=[str(worktrees)],
+                   evidence_root=[str(evidence)], launchd_dir=[str(launch)], gh_bin=str(gh))
+
+    def invoke(*args, options=options, issue_number=42):
+        argv = [sys.executable, str(SCRIPT), "ticket", "--issue", str(issue_number), "--json"]
+        for key, values in options.items():
+            for value in values if isinstance(values, list) else [values]:
+                argv.extend(["--" + key.replace("_", "-"), value])
+        return subprocess.run([*argv, *args], capture_output=True, text=True)
+
+    def run(*args, code=0, **kwargs):
+        result = invoke(*args, **kwargs)
+        assert result.returncode == code, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    return repo, worktrees, evidence, worktree, git, plist, issue, options, invoke, run
+
+
+def retained(result, path, reason):
+    assert {"path": str(path), "reason": reason} in result["retained"]
+
+
+def test_cleans_only_eligible_children(sandbox):
+    repo, _, evidence, worktree, git, plist, _, _, _, run = sandbox
+    container = evidence / "ticket42-report.ANf0b3HI"
+    container.mkdir()
+    merged = worktree(container / "merged")
+    (merged / ".venv").symlink_to(repo, target_is_directory=True)
+    for name in ("accept-01", "accept02", "b01", "accept-active", "deploy570", "publication"):
+        (container / name).mkdir()
+    (container / "publication" / "report.html").write_text("evidence")
+    current = repo / "current"
+    current.symlink_to(container / "accept-active", target_is_directory=True)
+    plist(f"PATH={current}/bin:/usr/bin")
+    result = run("--apply", "--no-writeback")
+    assert set(result["freed"]) == {str(merged), str(container / "accept-01"), str(container / "accept02")}
+    assert not any(Path(path).exists() for path in result["freed"])
+    assert str(merged) not in git("worktree", "list", "--porcelain")
+    assert (repo / ".gitignore").is_file()
+    retained(result, container, "contains_retained_children")
+    retained(result, container / "accept-active", "active_or_service_referenced")
+    retained(result, container / "deploy570", "different_issue")
+    retained(result, container / "publication", "sole_or_fixed_evidence")
+    retained(result, container / "b01", "contains_retained_children")
+
+
+def test_preserves_worktree_and_protected_path_guards(sandbox):
+    _, worktrees, evidence, worktree, git, _, _, _, _, run = sandbox
+    dirty, unique, ignored, pending, cited = [
+        worktree(worktrees / f"unnamed-{name}") for name in ("dirty", "unique", "ignored", "pending", "cited")
+    ]
+    (dirty / "local.txt").write_text("untracked")
+    git("commit", "--allow-empty", "-qm", "unique", cwd=unique)
+    (ignored / "local.sqlite3").write_text("database")
+    container = evidence / "ticket42"
+    protected = container / "accept-01"
+    protected.mkdir(parents=True)
+    (container / "STATE.json").write_text(json.dumps({
+        "issue_url": "https://example.invalid/example/project/issues/42",
+        "registered_paths": [str(path) for path in (dirty, unique, ignored, pending, cited)],
+        "pending_followup": {"worktree": str(pending)},
+    }))
+    issue = evidence.parent / "issue.json"
+    data = json.loads(issue.read_text())
+    data["comments"] = [{"body": f"Keep the evidence at `{cited / 'tracked.txt'}`."}]
+    issue.write_text(json.dumps(data))
+    result = run("--apply", "--no-writeback", "--protected-path", str(protected / "output"))
+    for folder, reason in ((dirty, "dirty_or_untracked_worktree"), (unique, "unmerged_unique_commits"),
+                           (ignored, "protected_or_unknown_ignored_files"), (pending, "pending_followup"),
+                           (protected, "protected_path"), (cited, "issue_referenced_evidence")):
+        assert folder.is_dir()
+        retained(result, folder, reason)
+    assert result["freed"] == []
+
+
+def test_open_preview_counts_once_and_apply_is_read_only(sandbox):
+    _, _, evidence, _, _, plist, issue, _, _, run = sandbox
+    container = evidence / "ticket42.X8yt5KQp"
+    copy = container / "accept-01"
+    copy.mkdir(parents=True)
+    (copy / "data").write_bytes(b"123456789")
+    plist(f"HOME={evidence.parent}")
+    data = json.loads(issue.read_text())
+    issue.write_text(json.dumps({**data, "state": "OPEN"}))
+    preview = run("--preview")
+    assert preview["eligible"] == [str(container)]
+    assert preview["eligible_logical_bytes"] == 9
+    applied = run("--apply")
+    assert applied["freed"] == []
+    retained(applied, copy, "issue_not_closed")
+    retained(applied, container, "issue_not_closed")
+    assert (copy / "data").read_bytes() == b"123456789"
+    assert all(json.loads(line)[:2] == ["issue", "view"]
+               for line in (issue.parent / "gh.log").read_text().splitlines())
+
+
+def test_shared_config_and_invalid_overrides(sandbox):
+    _, _, evidence, _, _, _, issue, options, invoke, run = sandbox
+    copy = evidence / "ticket42" / "accept-01"
+    copy.mkdir(parents=True)
+    config = issue.parent / "config.json"
+    valid = {**options, "host_label": "test.host-1", "comment_footer": "Example", "no_writeback": True}
+    config.write_text(json.dumps(valid))
+    assert run("--config", str(config), options={})["eligible"] == [str(copy.parent)]
+    for extra in ({"unexpected": True}, {"apply": True}, {"worktree_root": "oops"},
+                  {"host_label": "bad host"}, {"no_writeback": 1}):
+        config.write_text(json.dumps({**valid, **extra}))
+        assert invoke("--config", str(config), options={}).returncode == 2
+    config.write_text(json.dumps(valid))
+    assert invoke("--config", str(config), options={}, issue_number=0).returncode == 2
+    assert invoke("--config", str(config), "--host-label", "bad/host", options={}).returncode == 2
+
+
+def test_writeback_is_paginated_idempotent_and_reports_failure(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    copy = evidence / "ticket42" / "accept-01"
+    comment = issue.parent / "comment.json"
+    opts = ("--apply", "--host-label", "test-host", "--comment-footer", "Example footer")
+    for payload in (b"data", b"new data"):
+        copy.mkdir(parents=True)
+        (copy / "data").write_bytes(payload)
+        result = run(*opts)
+        assert result["comment_url"] == "https://example.invalid/42#issuecomment-9"
+        assert result["reclaimed_logical_bytes"] == len(payload)
+        body = json.loads(comment.read_text())["body"]
+        assert body.startswith("<!-- post-close-cleanup:host=test-host:issue=42 -->")
+        assert f"Reclaimed logical bytes: {len(payload)}" in body
+        assert re.search(r"Container free delta: -?\d+", body)
+        assert str(copy) in body and body.endswith("Example footer")
+    calls = [json.loads(line) for line in (issue.parent / "gh.log").read_text().splitlines()]
+    assert [call[call.index("-X") + 1] for call in calls if "-X" in call] == ["POST", "PATCH"]
+    (issue.parent / "fail-write").touch()
+    copy.mkdir(parents=True)
+    failed = run(*opts, code=1)
+    assert failed["status"] == "partial" and str(copy) in failed["freed"]
+    assert not copy.exists()
+
+
+def test_writeback_caps_itemization_and_preserves_marker_and_footer(sandbox):
+    _, _, evidence, _, _, _, issue, _, _, run = sandbox
+    task = evidence / "ticket42"
+    copy = task / "accept-01"
+    copy.mkdir(parents=True)
+    for index in range(1000):
+        (task / f"report-{index:04d}-{'a' * 60}.html").touch()
+
+    footer = "Example footer\n"
+    result = run("--apply", "--host-label", "test-host", "--comment-footer", footer)
+    body = json.loads((issue.parent / "comment.json").read_text())["body"]
+    all_items = [f"- Removed `{copy}`"] + [
+        f"- Retained `{item['path']}` ({item['reason']})" for item in result["retained"]
+    ]
+    assert len("\n".join(all_items)) > 65_536
+    assert len(body) <= 60_000
+    assert body.startswith("<!-- post-close-cleanup:host=test-host:issue=42 -->\n")
+    assert body.endswith("\n" + footer)
+    written_items = [line for line in body.splitlines() if line.startswith(("- Retained ", "- Removed "))]
+    assert written_items and written_items == all_items[:len(written_items)]
+    assert f"- ... ({len(all_items) - len(written_items)} more items)\n{footer}" in body
+
+
+def test_symlinks_never_expose_external_targets(sandbox):
+    _, _, evidence, _, _, _, _, _, _, run = sandbox
+    outside = evidence.parent / "outside"
+    (outside / "ticket42").mkdir(parents=True)
+    (outside / "ticket42" / "private").write_text("keep")
+    root_link = evidence.parent / "evidence-link"
+    root_link.symlink_to(outside, target_is_directory=True)
+    task = evidence / "ticket42"
+    disposable = task / "accept-real"
+    disposable.mkdir(parents=True)
+    (disposable / "external").symlink_to(outside, target_is_directory=True)
+    copy_link = task / "accept-link"
+    copy_link.symlink_to(outside, target_is_directory=True)
+    archive_copy = task / "accept-archive"
+    archive_copy.mkdir()
+    (archive_copy / "export.tar.gz").write_text("keep archive")
+    result = run("--apply", "--no-writeback", "--evidence-root", str(evidence), "--evidence-root", str(root_link))
+    assert not disposable.exists() and not (disposable / "external").is_symlink()
+    assert (outside / "ticket42" / "private").read_text() == "keep"
+    assert root_link.is_symlink()
+    retained(result, copy_link, "symlink_path")
+    retained(result, archive_copy, "sole_or_fixed_evidence")
+
+
+def test_d5_public_hygiene():
+    readme = ROOT / "README.md"
+    baseline = subprocess.check_output(["git", "-C", ROOT, "show", "origin/main:README.md"])
+    status = re.compile(rb"(?ms)^## " + "状态".encode() + rb"\n.*?(?=^## |\Z)")
+    assert status.search(readme.read_bytes()).group() == status.search(baseline).group()
+    assert all((SKILL / name).is_file() for name in ("SKILL.md", "CHANGELOG.md"))
+    word_file = os.environ.get("D5_FORBIDDEN_WORDS_FILE")
+    if not word_file:
+        pytest.skip("Set D5_FORBIDDEN_WORDS_FILE for the deployment-specific scan")
+    words = [line.strip().casefold() for line in Path(word_file).read_text().splitlines() if line.strip()]
+    assert words
+    for location in (SKILL, ROOT / "tests"):
+        for path in location.rglob("*"):
+            if path.is_file():
+                content = path.read_text().casefold()
+                assert not any(word in content for word in words), path.relative_to(ROOT)
+
+
+def test_calibrates_nested_worktree_ownership(sandbox):
+    repo, _, evidence, worktree, git, plist, issue, _, _, run = sandbox
+    (repo / "index.html").write_text("<main>Tracked source</main>")
+    (repo / ".gitignore").write_text(".venv\n*.sqlite3\n.code-review-graph/\n.cache/\n")
+    git("add", ".gitignore", "index.html")
+    git("commit", "-qm", "add tracked web source")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    task = evidence / "kelly42-report.ANf0b3HI"
+    wrapper = task / "accept-group.KcQqnvmI"
+    merged = wrapper / "public"
+    branch = "feat/kelly42-auto-danger-ui9gzt44-Ql43VK3F-20261203-" + "1234567890" * 4
+    git("worktree", "add", "-q", "-b", branch, merged, "main")
+    detached = worktree(wrapper / "build" / "detached")
+    for directory, file in ((".code-review-graph", "graph.db"), (".cache", "cache.bin")):
+        (merged / directory).mkdir()
+        (merged / directory / file).write_bytes(b"generated")
+    foreign = worktree(task / "accept573.5ja60sft" / "public")
+    unrelated = worktree(evidence / "ticket99" / "public")
+    kept_wrapper = task / "accept-evidence" / "build"
+    sibling = worktree(kept_wrapper / "public")
+    (kept_wrapper / "report.html").write_text("evidence")
+    guarded = task / "accept-service"
+    guarded.mkdir()
+    plist(f"cd {guarded}&&./run.sh")
+    issue.write_text(json.dumps({**json.loads(issue.read_text()), "body": None, "comments": [{"body": None}]}))
+
+    preview = run()
+    assert preview["eligible"] == sorted(map(str, (wrapper, sibling)))
+    assert str(unrelated) not in {item["path"] for item in preview["retained"]}
+    retained(preview, foreign, "different_issue")
+    retained(preview, guarded, "active_or_service_referenced")
+    applied = run("--apply")
+    assert applied["comment_url"] == "https://example.invalid/42#issuecomment-9"
+    assert set(applied["freed"]) == set(map(str, (merged, detached, detached.parent, wrapper, sibling)))
+    assert not wrapper.exists()
+    assert (kept_wrapper / "report.html").read_text() == "evidence"
+    assert (foreign / "index.html").read_text() == "<main>Tracked source</main>"
+    assert (unrelated / "index.html").read_text() == "<main>Tracked source</main>"
+    assert guarded.is_dir()
+    assert git("rev-parse", f"refs/heads/{branch}") == git("rev-parse", "main")
