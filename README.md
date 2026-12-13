@@ -43,6 +43,10 @@ agent_harness/
 
 - [ADR-0001：Skill 的存放、版本锁定与多运行时消费](docs/decisions/0001-skill-distribution.md)
 
+## 操作约定
+
+- [临时监控：跨主机的期限、交接与退役要求](docs/temporary-monitoring.md)
+
 ## 如何使用某个 Skill
 
 Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 tag 安装进业务仓库的项目层，并随业务仓库提交。这是 ADR-0001 提出的做法。v0.1.0 已用真实 tag 在 Linux 和 macOS 上安装成功，Claude Code、Codex、Antigravity 在装有它的项目里都能给出它的描述（记录见 [Issue #11](https://github.com/raymizzou/agent_harness/issues/11) 与 [#6](https://github.com/raymizzou/agent_harness/issues/6)；Antigravity 无法确认它没有自行读文件）。升级与回滚还没有用真实 tag 验证过。具体命令、目录布局和升级回滚方式见该 ADR。
