@@ -45,6 +45,7 @@ agent_harness/
 
 ## 操作约定
 
+- [指令治理：权限、冲突、按需读取与迁移验证](docs/instruction-governance.md)（附[合成验收案例](docs/instruction-governance-cases.md)）
 - [评审意见处置：固定候选、批量修复与建议项收尾](docs/review-disposition.md)（附[合成验收案例](docs/review-disposition-cases.md)）
 - [临时监控：跨主机的期限、交接与退役要求](docs/temporary-monitoring.md)
 
