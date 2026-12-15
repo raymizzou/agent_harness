@@ -37,7 +37,7 @@ agent_harness/
 | 名字 | 状态 | 说明 |
 | --- | --- | --- |
 | [`pr-reviewer`](skills/pr-reviewer/SKILL.md) | v0.1.0，尚无 Eval 基线 | 独立、只读地评审一个 PR：问题背景与修法是否被遵循，测试是否完备。契约见 [Issue #6](https://github.com/raymizzou/agent_harness/issues/6) |
-| [`post-close-cleanup`](skills/post-close-cleanup/SKILL.md) | v0.1.0，已完成合成沙箱试跑 | 工单关闭时只读盘点本票遗留工作树与临时副本并顺口提示用户，经明确确认后清理并留存一条回收记录 |
+| [`post-close-cleanup`](skills/post-close-cleanup/SKILL.md) | v0.1.0 已完成合成沙箱试跑。复盘合并入口尚未发布 | 只读盘点本票工作树与临时副本，在收尾汇报中一起提出清理建议，也可单独使用。获批后清理并留痕 |
 
 ## 决策记录
 
@@ -49,6 +49,7 @@ agent_harness/
 - [个人 Wiki 读取核对](docs/wiki-read-check.md)（附[合成文件验收案例](docs/wiki-read-check-cases.md)）
 - [指令治理：权限、冲突、按需读取与迁移验证](docs/instruction-governance.md)（附[合成验收案例](docs/instruction-governance-cases.md)）
 - [评审意见处置：固定候选、批量修复与建议项收尾](docs/review-disposition.md)（附[合成验收案例](docs/review-disposition-cases.md)）
+- [工单复盘与收尾](docs/ticket-retrospective.md)（附[汇报模板](docs/ticket-retrospective-template.md)和[合成验收案例](docs/ticket-retrospective-cases.md)，尚未发布或在真实工单试用）
 - [临时监控：跨主机的期限、交接与退役要求](docs/temporary-monitoring.md)
 
 ## 如何使用某个 Skill
