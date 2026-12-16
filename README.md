@@ -49,6 +49,7 @@ agent_harness/
 - [个人 Wiki 读取核对](docs/wiki-read-check.md)（附[合成文件验收案例](docs/wiki-read-check-cases.md)）
 - [个人 Wiki MVP 的索引、写作与维护](docs/wiki-mvp.md)
 - [指令治理：权限、冲突、按需读取与迁移验证](docs/instruction-governance.md)（附[合成验收案例](docs/instruction-governance-cases.md)）
+- [从用户预期到独立验收](docs/requirements-acceptance.md)（附[合成验收案例](docs/requirements-acceptance-cases.md)）
 - [评审意见处置：固定候选、批量修复与建议项收尾](docs/review-disposition.md)（附[合成验收案例](docs/review-disposition-cases.md)）
 - [工单复盘与收尾](docs/ticket-retrospective.md)（附[汇报模板](docs/ticket-retrospective-template.md)和[合成验收案例](docs/ticket-retrospective-cases.md)，尚未发布或在真实工单试用）
 - [临时监控：跨主机的期限、交接与退役要求](docs/temporary-monitoring.md)
