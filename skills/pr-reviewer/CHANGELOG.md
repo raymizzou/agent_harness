@@ -1,5 +1,10 @@
 # Changelog：pr-reviewer
 
+## 未发布
+
+- 在既有评审步骤和评论字段中检查新增防护对合法输入、约定结果和失败路径的影响。
+- 区分有反证的越界或不可达情形与关键材料缺失。建议按能否解决问题并保住契约与保护来比较修法。
+
 ## v0.1.0
 
 首个版本，由 OpenTrader 现行的 PR 评审流程固化而来。契约的来龙去脉与确认记录见 [Issue #6](https://github.com/raymizzou/agent_harness/issues/6)。
