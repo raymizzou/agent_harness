@@ -53,6 +53,7 @@ agent_harness/
 - [评审意见处置：固定候选、批量修复与建议项收尾](docs/review-disposition.md)（附[合成验收案例](docs/review-disposition-cases.md)）
 - [工单复盘与收尾](docs/ticket-retrospective.md)（附[汇报模板](docs/ticket-retrospective-template.md)和[合成验收案例](docs/ticket-retrospective-cases.md)，尚未发布或在真实工单试用）
 - [临时监控：跨主机的期限、交接与退役要求](docs/temporary-monitoring.md)
+- [测试设计：保护契约、控制时间与 CI 成本](docs/test-design.md)（附[合成验收案例](docs/test-design-cases.md)）
 
 ## 如何使用某个 Skill
 
