@@ -26,7 +26,7 @@ HARNESS=$(cd "$(dirname "$SELF")/../.." && pwd)
 if [ -z "${DFLOW_NO_SYNC:-}" ]; then
   export DFLOW_NO_SYNC=1
   if [ "$(git -C "$HARNESS" symbolic-ref -q --short HEAD 2>/dev/null || true)" != main ]; then
-    echo "警告：$HARNESS 不在 main 分支上，没有更新 Agent Harness" >&2
+    echo "警告：$HARNESS 不在 main 分支上，没有更新 Agent Harness，这次用的是 $(git -C "$HARNESS" rev-parse --short HEAD 2>/dev/null || echo 未知)" >&2
   else
     old=$(git -C "$HARNESS" rev-parse HEAD)
     if git -C "$HARNESS" pull -q --ff-only </dev/null >&2; then
@@ -71,7 +71,7 @@ else
 fi
 [[ "$M" =~ ^[A-Za-z0-9._-]+$ ]] || die "机器名不合法：$M"
 
-# 本机直接执行；别的机器走 ssh，地址取 hc 登记的 target（不是 ssh 接入的机器暂不支持）。远端脚本只用 POSIX 写法
+# 本机直接执行；别的机器走 ssh，地址取 hc 登记的 target，可带端口（不是 ssh 接入的机器暂不支持）。远端脚本只用 POSIX 写法
 if [ "$M" = local ]; then
   RHOME=$HOME; ONM=()
   remote() { "${SHELL:-/bin/sh}" -ls "$@"; }
@@ -81,12 +81,14 @@ else
   machines
   H=$(hcq 'print(next((m.get("target") or "" for m in ms if m["name"]==sys.argv[2] and not m.get("via")), ""))' "$M")
   [ -n "$H" ] || die "hc 里没有机器 ${M}，或它不是通过 ssh 接入的"
+  SSHP=(); if [[ "$H" =~ ^(.+):([0-9]+)$ ]]; then H=${BASH_REMATCH[1]}; SSHP=(-p "${BASH_REMATCH[2]}"); fi
   [[ "$H" =~ ^[A-Za-z0-9@._-]+$ ]] || die "机器地址不合法：$H"
-  RHOME=$(ssh -n -o BatchMode=yes "$H" 'printf %s "$HOME"') || die "连不上工作机 $M"
+  xssh() { ssh -o BatchMode=yes ${SSHP[@]+"${SSHP[@]}"} "$@"; }
+  RHOME=$(xssh -n "$H" 'printf %s "$HOME"') || die "连不上工作机 $M"
   ONM=(--on "$M")
-  remote() { ssh -o BatchMode=yes "$H" '"$SHELL"' -ls "$@"; }
-  rsh() { ssh -n -o BatchMode=yes "$H" "$1"; }
-  put() { [ -s "$1" ] || die "文件不存在或为空：$1"; ssh -o BatchMode=yes "$H" "cat > $ST/$2" < "$1"; }
+  remote() { xssh "$H" '"$SHELL"' -ls "$@"; }
+  rsh() { xssh -n "$H" "$1"; }
+  put() { [ -s "$1" ] || die "文件不存在或为空：$1"; xssh "$H" "cat > $ST/$2" < "$1"; }
 fi
 PROJECTS=${DFLOW_PROJECTS:-$RHOME/projects}
 TREES=${DFLOW_TREES:-$RHOME/worktrees}
@@ -134,6 +136,11 @@ if [ ! -e "$1" ]; then
   [ "$6" = none ] && { echo "工作机上没有 $1。请在该仓库的本地克隆里运行 start，以便自动克隆" >&2; exit 1; }
   echo "工作机上没有该仓库，正在克隆"; git clone -q "$6" "$1" </dev/null
 fi
+if [ "$6" != none ]; then
+  norm() { printf '%s' "$1" | sed -E 's#^[a-z+]+://##; s#^[^@/]*@##; s#:#/#; s#\.git$##; s#/+$##'; }
+  have=$(git -C "$1" remote get-url origin 2>/dev/null || true)
+  [ "$(norm "$have")" = "$(norm "$6")" ] || { echo "工作机上的 $1 指向 ${have:-（没有 origin）}，和本机的 $6 不是同一个仓库" >&2; exit 1; }
+fi
 [ -e "$2" ] && { echo "工作树已存在：$2" >&2; exit 1; }
 [ -e "$3" ] && { echo "任务记录已存在：$3" >&2; exit 1; }
 cd "$1"; git fetch -q origin "$5" </dev/null
@@ -160,7 +167,7 @@ work)
 diff)
   has_start
   remote "$WT" "$ST" <<'E'
-cd "$1"; git status --short; git add -AN . </dev/null; git --no-pager diff "$(cat "$2/base")"; git reset -q </dev/null
+cd "$1" || exit 1; git status --short; git add -AN . </dev/null; git --no-pager diff "$(cat "$2/base")"; git reset -q </dev/null
 E
   ;;
 commit)
@@ -173,7 +180,8 @@ E
   ;;
 review)
   has_start; N=$(date +%Y%m%d-%H%M%S); put "${4:?缺少评审任务单}" "review-$N.md"; put "$SKILL" pr-reviewer.md
-  [ -z "$(rsh "git -C $WT status --porcelain")" ] || die "工作树有未提交的改动，先 commit 再评审"
+  STATUS=$(rsh "git -C $WT status --porcelain") || die "读不到工作树状态"
+  [ -z "$STATUS" ] || die "工作树有未提交的改动，先 commit 再评审"
   SID=$(session reviewer)
   codex_run review read-only gpt-6.3-astra xhigh "review-$N-reply.md" \
 "你是独立评审员。先完整读取评审规则 $ST/pr-reviewer.md，再读取评审任务单 $ST/review-$N.md，然后按规则评审当前仓库 ${WT}。这是一次性的非交互运行：读完直接开始，不要停下来等 ACK 或放行，不要派生其他 agent。只读，不发布。最后的回复就是评审结果，用规则里的输出格式。" "$SID"
@@ -189,7 +197,8 @@ check)
 publish)
   has_start; [ -s "${4:-}" ] && [ -s "${5:-}" ] || die "缺少 PR 标题或正文文件"
   rsh "cd $WT && git push -q -u origin $TASK </dev/null" || die "推送失败"
-  gh pr view "$TASK" --json url -q .url 2>/dev/null || gh pr create --base "$(rsh "cat $ST/base-branch")" --head "$TASK" --title "$(cat "$4")" --body-file "$5"
+  URLS=$(gh pr list --head "$TASK" --state open --json url -q '.[].url') || die "查询 PR 失败，没有创建新 PR"
+  if [ -n "$URLS" ]; then echo "$URLS"; else gh pr create --base "$(rsh "cat $ST/base-branch")" --head "$TASK" --title "$(cat "$4")" --body-file "$5"; fi
   ;;
 clean)
   MODE=${4:-preview}; case "$MODE" in preview|yes) ;; *) die "第三个参数只能是 yes";; esac
@@ -210,8 +219,8 @@ if [ -d "$2" ]; then
   merged=no
   if [ "$6" = "MERGED-$head" ]; then merged=yes
   elif [ -f "$3/base" ] && [ "$head" != "$(cat "$3/base")" ] && git merge-base --is-ancestor "$head" "origin/$base"; then merged=yes; fi
-  busy=$(lsof -d cwd -Fn 2>/dev/null | grep -cE "^n$2(/|\$)")
-  echo "工作树 $2：$(du -sh "$2" | cut -f1)，未提交改动 $dirty 项，已合并：${merged}，在其中运行的进程 $busy 个"
+  if command -v lsof >/dev/null 2>&1; then busy=$(lsof -d cwd -Fn 2>/dev/null | grep -cE "^n$2(/|\$)"); else busy="未知（没有 lsof）"; fi
+  echo "工作树 $2：$(du -sh "$2" | cut -f1)，未提交改动 $dirty 项，已合并：${merged}，在其中运行的进程：${busy}"
   git -C "$2" status --porcelain --ignored | grep '^!!' | head -10 | sed 's/^!! /  会一并删除的忽略文件：/'
   if [ "$dirty" = 0 ] && [ "$merged" = yes ] && [ "$busy" = 0 ]; then keep=0; else echo "  → 保留：有未提交改动、未确认合并或仍有进程在用"; fi
 else echo "工作树已不存在：$2"; fi
@@ -221,11 +230,16 @@ if [ -d "$3" ]; then
 fi
 echo "可用空间：$(avail)"
 [ "$5" = yes ] || { echo "以上是预览，没有删除任何东西。"; exit 0; }
-[ "$keep" = 0 ] && { git worktree remove "$2" </dev/null && echo "已移除工作树，分支保留" || echo "工作树移除失败，已保留"; }
+rc=0
+if [ "$keep" = 0 ]; then
+  if git worktree remove "$2" </dev/null; then echo "已移除工作树，分支保留"; else echo "工作树移除失败，已保留"; rc=1; fi
+fi
 if [ -d "$3/scratch" ]; then
-  if [ ! -d "$2" ]; then rm -rf -- "$3/scratch" && echo "已删除 scratch"; else echo "工作树保留，scratch 也保留"; fi
+  if [ -d "$2" ]; then echo "工作树保留，scratch 也保留"
+  elif rm -rf -- "$3/scratch"; then echo "已删除 scratch"; else echo "scratch 删除失败"; rc=1; fi
 fi
 echo "清理后可用空间：$(avail)"
+exit $rc
 E
   ;;
 *) die "未知命令：$CMD";;
