@@ -136,11 +136,11 @@ if [ ! -e "$1" ]; then
   [ "$6" = none ] && { echo "工作机上没有 $1。请在该仓库的本地克隆里运行 start，以便自动克隆" >&2; exit 1; }
   echo "工作机上没有该仓库，正在克隆"; git clone -q "$6" "$1" </dev/null
 fi
-if [ "$6" != none ]; then
-  norm() { printf '%s' "$1" | sed -E 's#^[a-z+]+://##; s#^[^@/]*@##; s#:#/#; s#\.git$##; s#/+$##'; }
-  have=$(git -C "$1" remote get-url origin 2>/dev/null || true)
-  [ "$(norm "$have")" = "$(norm "$6")" ] || { echo "工作机上的 $1 指向 ${have:-（没有 origin）}，和本机的 $6 不是同一个仓库" >&2; exit 1; }
-fi
+[ "$6" = none ] && { echo "本机当前目录不是 $(basename "$1") 的克隆（或没有 origin），无法核对工作机上的 $1。请在该仓库的本地克隆里运行 start" >&2; exit 1; }
+# 归一成 主机/路径：去掉尾斜杠和 .git；URL 写法去掉协议、用户和端口；scp 写法把主机后的冒号换成斜杠
+norm() { printf '%s' "$1" | sed -E 's#/+$##; s#\.git$##; s#^[a-z+]+://([^@/]*@)?([^/:]+)(:[0-9]+)?/#\2/#; s#^[^@/:]*@##; s#^([^/:]+):#\1/#'; }
+have=$(git -C "$1" remote get-url origin 2>/dev/null || true)
+[ "$(norm "$have")" = "$(norm "$6")" ] || { echo "工作机上的 $1 指向 ${have:-（没有 origin）}，和本机的 $6 不是同一个仓库" >&2; exit 1; }
 [ -e "$2" ] && { echo "工作树已存在：$2" >&2; exit 1; }
 [ -e "$3" ] && { echo "任务记录已存在：$3" >&2; exit 1; }
 cd "$1"; git fetch -q origin "$5" </dev/null
@@ -197,16 +197,17 @@ check)
 publish)
   has_start; [ -s "${4:-}" ] && [ -s "${5:-}" ] || die "缺少 PR 标题或正文文件"
   rsh "cd $WT && git push -q -u origin $TASK </dev/null" || die "推送失败"
-  URLS=$(gh pr list --head "$TASK" --state open --json url -q '.[].url') || die "查询 PR 失败，没有创建新 PR"
-  if [ -n "$URLS" ]; then echo "$URLS"; else gh pr create --base "$(rsh "cat $ST/base-branch")" --head "$TASK" --title "$(cat "$4")" --body-file "$5"; fi
+  BASEBR=$(rsh "cat $ST/base-branch") || die "读不到任务的基线分支"
+  URLS=$(gh pr list --head "$TASK" --state open --json url,isCrossRepository,baseRefName -q ".[] | select(.isCrossRepository == false and .baseRefName == \"$BASEBR\") | .url") || die "查询 PR 失败，没有创建新 PR"
+  if [ -n "$URLS" ]; then echo "$URLS"; else gh pr create --base "$BASEBR" --head "$TASK" --title "$(cat "$4")" --body-file "$5"; fi
   ;;
 clean)
   MODE=${4:-preview}; case "$MODE" in preview|yes) ;; *) die "第三个参数只能是 yes";; esac
-  # 工作机的 gh 可能未登录，PR 状态在本机查；必须在该仓库的本地克隆里运行。head 必须与工作树一致才算已合并
-  PR=$(gh pr view "$TASK" --json state,headRefOid -q '.state+"-"+.headRefOid' 2>/dev/null || true)
-  [[ "$PR" =~ ^[A-Z]+-[0-9a-f]{40}$ ]] || PR=none
+  # 工作机的 gh 可能未登录，PR 状态在本机查；必须在该仓库的本地克隆里运行。按分支名查已合并的 PR，head 必须与工作树一致才算已合并
+  HEADS=$(gh pr list --head "$TASK" --state merged --json headRefOid -q '.[].headRefOid' 2>/dev/null | tr '\n' ',' || true)
+  [[ "$HEADS" =~ ^([0-9a-f]{40},)+$ ]] || HEADS=none   # 逗号分隔：远端参数经 ssh 拼成一行，不能含空格
   echo "工作机：$M"
-  remote "$R" "$WT" "$ST" "$TASK" "$MODE" "$PR" <<'E'
+  remote "$R" "$WT" "$ST" "$TASK" "$MODE" "$HEADS" <<'E'
 cd "$1" || exit 1
 [ -e "$2" ] || [ -e "$3" ] || { echo "没有这个任务的工作树或记录" >&2; exit 1; }
 avail() { df -Pk "$HOME" | awk 'NR==2{printf "%.1fG", $4/1048576}'; }
@@ -217,9 +218,12 @@ if [ -d "$2" ]; then
   dirty=$(git -C "$2" status --porcelain | wc -l | tr -d ' '); head=$(git -C "$2" rev-parse HEAD)
   # 只有“PR 已合并且 head 一致”或“有自己的提交且已进入基线分支”才算已合并；没有提交的工作树一律保留
   merged=no
-  if [ "$6" = "MERGED-$head" ]; then merged=yes
+  case ",$6" in *",$head,"*) merged=yes;; esac
+  if [ "$merged" = yes ]; then :
   elif [ -f "$3/base" ] && [ "$head" != "$(cat "$3/base")" ] && git merge-base --is-ancestor "$head" "origin/$base"; then merged=yes; fi
-  if command -v lsof >/dev/null 2>&1; then busy=$(lsof -d cwd -Fn 2>/dev/null | grep -cE "^n$2(/|\$)"); else busy="未知（没有 lsof）"; fi
+  real=$(cd "$2" && pwd -P) || real=
+  if [ -z "$real" ]; then busy="未知（取不到实际路径）"
+  elif command -v lsof >/dev/null 2>&1; then busy=$(lsof -d cwd -Fn 2>/dev/null | grep -cE "^n$real(/|\$)"); else busy="未知（没有 lsof）"; fi
   echo "工作树 $2：$(du -sh "$2" | cut -f1)，未提交改动 $dirty 项，已合并：${merged}，在其中运行的进程：${busy}"
   git -C "$2" status --porcelain --ignored | grep '^!!' | head -10 | sed 's/^!! /  会一并删除的忽略文件：/'
   if [ "$dirty" = 0 ] && [ "$merged" = yes ] && [ "$busy" = 0 ]; then keep=0; else echo "  → 保留：有未提交改动、未确认合并或仍有进程在用"; fi
