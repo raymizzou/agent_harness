@@ -37,11 +37,13 @@ agent_harness/
 | 名字 | 状态 | 说明 |
 | --- | --- | --- |
 | [`pr-reviewer`](skills/pr-reviewer/SKILL.md) | v0.1.0，尚无 Eval 基线 | 独立、只读地评审一个 PR：问题背景与修法是否被遵循，测试是否完备。契约见 [Issue #6](https://github.com/raymizzou/agent_harness/issues/6) |
+| [`dev-flow`](skills/dev-flow/SKILL.md) | 跟随 main，不发 tag | 跨仓库的开发流程：Main 规划和调度，工作机上的 Codex 实现，独立评审。工作机自动发现，可以是本机。安装方式见下文 |
 | [`post-close-cleanup`](skills/post-close-cleanup/SKILL.md) | v0.1.0 已完成合成沙箱试跑。复盘合并入口尚未发布 | 只读盘点本票工作树与临时副本，在收尾汇报中一起提出清理建议，也可单独使用。获批后清理并留痕 |
 
 ## 决策记录
 
 - [ADR-0001：Skill 的存放、版本锁定与多运行时消费](docs/decisions/0001-skill-distribution.md)
+- [ADR-0002：跨仓库工具类 Skill 装在用户级目录，跟随 main](docs/decisions/0002-cross-repo-tool-skills.md)
 
 ## 操作约定
 
@@ -62,3 +64,16 @@ Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 
 ## 许可证
 
 待定，转公开前确定。
+
+### 例外：dev-flow 装在每台机器的用户级目录
+
+dev-flow 跨仓库使用，并且要始终用最新的 main，所以不进业务仓库（见 ADR-0002）。在每台要当 Main 的机器上做一次：
+
+```
+git clone <本仓库地址> ~/.local/share/agent-harness   # 用这台机器能免交互拉取的地址
+mkdir -p ~/.claude/skills ~/.agents/skills
+ln -s ~/.local/share/agent-harness/skills/dev-flow ~/.claude/skills/dev-flow   # Claude Code
+ln -s ~/.local/share/agent-harness/skills/dev-flow ~/.agents/skills/dev-flow   # Codex、Antigravity
+```
+
+之后每次运行 dev-flow 都会先把这份检出快进到最新 main。新增机器时，在这台机器上做同样的三步，再到 hc 里登记它；dev-flow 会自动发现。
