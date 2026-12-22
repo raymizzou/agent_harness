@@ -70,10 +70,10 @@ Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 
 dev-flow 跨仓库使用，并且要始终用最新的 main，所以不进业务仓库（见 ADR-0002）。在每台要当 Main 的机器上做一次：
 
 ```
-git clone <本仓库地址> ~/.local/share/agent-harness   # 用这台机器能免交互拉取的地址
+git clone <本仓库地址> ~/.local/share/agent-harness-main   # 用这台机器能免交互拉取的地址
 mkdir -p ~/.claude/skills ~/.agents/skills
-ln -s ~/.local/share/agent-harness/skills/dev-flow ~/.claude/skills/dev-flow   # Claude Code
-ln -s ~/.local/share/agent-harness/skills/dev-flow ~/.agents/skills/dev-flow   # Codex、Antigravity
+ln -s ~/.local/share/agent-harness-main/skills/dev-flow ~/.claude/skills/dev-flow   # Claude Code
+ln -s ~/.local/share/agent-harness-main/skills/dev-flow ~/.agents/skills/dev-flow   # Codex、Antigravity
 ```
 
-之后每次运行 dev-flow 都会先把这份检出快进到最新 main。新增机器时，在这台机器上做同样的三步，再到 hc 里登记它；dev-flow 会自动发现。
+目录名可以换（比如这个目录已被占用时），脚本是顺着软链接找到检出的。之后每次运行 dev-flow 都会先把这份检出快进到最新 main。新增机器时，在这台机器上做同样的三步，再到 hc 里登记它；dev-flow 会自动发现。
