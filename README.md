@@ -45,17 +45,15 @@ agent_harness/
 - [ADR-0001：Skill 的存放、版本锁定与多运行时消费](docs/decisions/0001-skill-distribution.md)
 - [ADR-0002：跨仓库工具类 Skill 装在用户级目录，跟随 main](docs/decisions/0002-cross-repo-tool-skills.md)
 
-## 操作约定
+## 通用规则
 
-- [任务上下文核对：目标、工作树、规则与证据新鲜度](docs/task-context-check.md)（附[合成验收案例](docs/task-context-check-cases.md)）
-- [个人 Wiki 读取核对](docs/wiki-read-check.md)（附[合成文件验收案例](docs/wiki-read-check-cases.md)）
-- [个人 Wiki MVP 的索引、写作与维护](docs/wiki-mvp.md)
-- [指令治理：权限、冲突、按需读取与迁移验证](docs/instruction-governance.md)（附[合成验收案例](docs/instruction-governance-cases.md)）
-- [从用户预期到独立验收](docs/requirements-acceptance.md)（附[合成验收案例](docs/requirements-acceptance-cases.md)）
-- [评审意见处置：固定候选、批量修复与建议项收尾](docs/review-disposition.md)（附[合成验收案例](docs/review-disposition-cases.md)）
-- [工单复盘与收尾](docs/ticket-retrospective.md)（附[汇报模板](docs/ticket-retrospective-template.md)和[合成验收案例](docs/ticket-retrospective-cases.md)，尚未发布或在真实工单试用）
-- [临时监控：跨主机的期限、交接与退役要求](docs/temporary-monitoring.md)
-- [测试设计：保护契约、控制时间与 CI 成本](docs/test-design.md)（附[合成验收案例](docs/test-design-cases.md)）
+做什么事该读哪份规则，见[通用规则索引](docs/README.md)。
+
+每台机器在个人规则里放一条固定入口，只放一次。以后新增或修改规则只改本仓库，不用再动各台机器：
+
+> Agent Harness 通用规则：开始或恢复任务时，先用 `git pull --ff-only` 更新 `~/.local/share/agent-harness-main`，再读其中的 `docs/README.md`；做表里列出的事之前，先读对应规则。更新失败就用本地版本并说明。只读角色不更新，读任务书指定的版本。项目锁定了副本的，用项目锁定的副本。
+
+这个目录的安装方式见下文 dev-flow 一节。
 
 ## 如何使用某个 Skill
 
