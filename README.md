@@ -51,9 +51,9 @@ agent_harness/
 
 每台机器在个人规则里放一条固定入口，只放一次。以后新增或修改规则只改本仓库，不用再动各台机器：
 
-> Agent Harness 通用规则：开始或恢复任务时，先用 `git pull --ff-only` 更新 `~/.local/share/agent-harness-main`，再读其中的 `docs/README.md`；做表里列出的事之前，先读对应规则。更新失败就用本地版本并说明。只读角色不更新，读任务书指定的版本。项目锁定了副本的，用项目锁定的副本。
+> Agent Harness 通用规则：Main 开始或恢复任务时，先用 `git pull --ff-only` 更新 `~/.local/share/agent-harness-main`，再读其中的 `docs/README.md`；做表里列出的事之前，先读对应规则。更新失败就用本地版本，并说明提交号；读不到索引就报告，暂停依赖它的动作。Worker 和 Reviewer 不更新，按任务书给的规则和版本执行。项目锁定了副本的，用项目锁定的副本。
 
-这个目录的安装方式见下文 dev-flow 一节。
+这个目录的安装方式见下文 dev-flow 一节。换过目录的，入口里写实际目录。先更新到含有索引的版本，再放入口。
 
 ## 如何使用某个 Skill
 
