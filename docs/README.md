@@ -7,7 +7,7 @@
 | 开始任务计划、交接、恢复会话，或目标版本变化 | [任务上下文核对](task-context-check.md) |
 | 澄清需求、写方案、评审方案、按方案实施或修复、独立验收 | [从用户预期到独立验收](requirements-acceptance.md) |
 | 派出或执行代码评审、处理评审意见 | [评审意见处置](review-disposition.md) |
-| 写或改测试、给测试提速 | [测试设计](test-design.md) |
+| 写、改或运行测试，给测试提速 | [测试设计](test-design.md) |
 | 启动、交接或停止临时验证或监控 | [临时监控](temporary-monitoring.md) |
 | 修改个人或项目的 Agent 指令、工作流，或确认它们已生效 | [指令治理](instruction-governance.md) |
 | 工单验收后复盘和收尾 | [工单复盘与收尾](ticket-retrospective.md)（附[汇报模板](ticket-retrospective-template.md)，尚未在真实工单试用） |
