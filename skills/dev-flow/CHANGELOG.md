@@ -2,6 +2,10 @@
 
 dev-flow 不发 tag，各机器跟随 main（见 [ADR-0002](../../docs/decisions/0002-cross-repo-tool-skills.md)），这里按日期记录。
 
+## 2026-12-28
+
+- 写方案前先按 `docs/requirements-acceptance.md` 第 1 节和用户逐个问清，“用户通常只出现两次”从问清之后算起。脚本不变。
+
 ## 2026-12-25
 
 - 指定的评审方与 `dflow.sh review` 实际使用的机器、模型、强度、档位和只读限制都一致时，可以直接用它，不必另开标签页或等 ACK。其他评审要求不变，脚本不变。
