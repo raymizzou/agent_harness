@@ -39,6 +39,9 @@ agent_harness/
 | [`pr-reviewer`](skills/pr-reviewer/SKILL.md) | v0.1.0，尚无 Eval 基线 | 独立、只读地评审一个 PR：问题背景与修法是否被遵循，测试是否完备。契约见 [Issue #6](https://github.com/raymizzou/agent_harness/issues/6) |
 | [`dev-flow`](skills/dev-flow/SKILL.md) | 跟随 main，不发 tag | 跨仓库的开发流程：Main 规划和调度，工作机上的 Codex 实现，独立评审。工作机自动发现，可以是本机。安装方式见下文 |
 | [`post-close-cleanup`](skills/post-close-cleanup/SKILL.md) | v0.1.0 已完成合成沙箱试跑。复盘合并入口尚未发布 | 只读盘点本票工作树与临时副本，在收尾汇报中一起提出清理建议，也可单独使用。获批后清理并留痕 |
+| [`design-principles`](skills/design-principles/SKILL.md) | 跟随 main，不发 tag，效果尚未验证 | 建立、应用和修订项目的取舍原则 |
+| [`project-goals`](skills/project-goals/SKILL.md) | 跟随 main，不发 tag，效果尚未验证 | 定义项目与子系统目标，用实测数据核对改动成效 |
+| [`empirical-research`](skills/empirical-research/SKILL.md) | 跟随 main，不发 tag，效果尚未验证 | 动手前查证新需求、新想法或方案的成效 |
 
 ## 决策记录
 
@@ -53,25 +56,42 @@ agent_harness/
 
 > Agent Harness 通用规则：Main 开始或恢复任务时，先用 `git pull --ff-only` 更新 `~/.local/share/agent-harness-main`，再读其中的 `docs/README.md`；做表里列出的事之前，先读对应规则。更新失败就用本地版本，并说明提交号；读不到索引就报告，暂停依赖它的动作。Worker 和 Reviewer 不更新，按任务书给的规则和版本执行。项目锁定了副本的，用项目锁定的副本。
 
-这个目录的安装方式见下文 dev-flow 一节。换过目录的，入口里写实际目录。先更新到含有索引的版本，再放入口。
+这个目录的安装方式见下文「安装用户级 Skill」。换过目录的，入口里写实际目录。先更新到含有索引的版本，再放入口。
 
 ## 如何使用某个 Skill
 
-Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 tag 安装进业务仓库的项目层，并随业务仓库提交。这是 ADR-0001 提出的做法。v0.1.0 已用真实 tag 在 Linux 和 macOS 上安装成功，Claude Code、Codex、Antigravity 在装有它的项目里都能给出它的描述（记录见 [Issue #11](https://github.com/raymizzou/agent_harness/issues/11) 与 [#6](https://github.com/raymizzou/agent_harness/issues/6)；Antigravity 无法确认它没有自行读文件）。升级与回滚还没有用真实 tag 验证过。具体命令、目录布局和升级回滚方式见该 ADR。
+业务仓库锁定的 Skill 通过 [`npx skills`](https://github.com/vercel-labs/skills) 以固定的 tag 安装进业务仓库的项目层，并随业务仓库提交。这是 ADR-0001 提出的做法。v0.1.0 已用真实 tag 在 Linux 和 macOS 上安装成功，Claude Code、Codex、Antigravity 在装有它的项目里都能给出它的描述（记录见 [Issue #11](https://github.com/raymizzou/agent_harness/issues/11) 与 [#6](https://github.com/raymizzou/agent_harness/issues/6)；Antigravity 无法确认它没有自行读文件）。升级与回滚还没有用真实 tag 验证过。具体命令、目录布局和升级回滚方式见该 ADR。
 
 ## 许可证
 
-待定，转公开前确定。
+待定，转公开前确定。社区版改写的来源与 MIT 许可见 [第三方许可](THIRD_PARTY_NOTICES.md)。
 
-### 例外：dev-flow 装在每台机器的用户级目录
+### 安装用户级 Skill
 
-dev-flow 跨仓库使用，并且要始终用最新的 main，所以不进业务仓库（见 ADR-0002）。在每台要当 Main 的机器上做一次：
+按 [ADR-0002](docs/decisions/0002-cross-repo-tool-skills.md)，四个跨仓库 Skill 共用一份跟踪 main 的检出。首次使用时克隆本仓库，已有检出先按通用规则更新。把仓库地址替换成该环境可拉取的地址。
 
+```sh
+repo_dir="$HOME/.local/share/agent-harness-main"
+if [ ! -d "$repo_dir/.git" ]; then
+  git clone '<本仓库地址>' "$repo_dir" || exit 1
+fi
+
+# Claude Code 用 ~/.claude/skills，Codex 和 Antigravity 用 ~/.agents/skills。
+mkdir -p "$HOME/.claude/skills" "$HOME/.agents/skills" || exit 1
+for skill in dev-flow design-principles project-goals empirical-research; do
+  if [ ! -f "$repo_dir/skills/$skill/SKILL.md" ]; then
+    printf '检出缺少 %s/SKILL.md\n' "$skill" >&2
+    exit 1
+  fi
+  for skills_dir in "$HOME/.claude/skills" "$HOME/.agents/skills"; do
+    target="$skills_dir/$skill"
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      printf '已存在，跳过 %s\n' "$target"
+      continue
+    fi
+    ln -s "$repo_dir/skills/$skill" "$target" || exit 1
+  done
+done
 ```
-git clone <本仓库地址> ~/.local/share/agent-harness-main   # 用这台机器能免交互拉取的地址
-mkdir -p ~/.claude/skills ~/.agents/skills
-ln -s ~/.local/share/agent-harness-main/skills/dev-flow ~/.claude/skills/dev-flow   # Claude Code
-ln -s ~/.local/share/agent-harness-main/skills/dev-flow ~/.agents/skills/dev-flow   # Codex、Antigravity
-```
 
-目录名可以换（比如这个目录已被占用时），脚本是顺着软链接找到检出的。之后每次运行 dev-flow 都会先把这份检出快进到最新 main。新增机器时，在这台机器上做同样的三步，再到 hc 里登记它；dev-flow 会自动发现。
+可按实际检出位置调整 `repo_dir`。之后每次运行 dev-flow 都会先把这份检出快进到最新 main。新增 dev-flow 工作机时，在该机器安装后到 hc 登记，dev-flow 会自动发现。

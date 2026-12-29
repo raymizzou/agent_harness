@@ -6,15 +6,21 @@
 | --- | --- |
 | 开始任务计划、交接、恢复会话，或目标版本变化 | [任务上下文核对](task-context-check.md) |
 | 澄清需求、写方案、评审方案、按方案实施或修复、独立验收 | [从用户预期到独立验收](requirements-acceptance.md) |
+| 项目第一次用，缺 `PRINCIPLES.md` 或 `GOALS.md` | 提议建立一次。用户同意后，用 [design-principles](../skills/design-principles/SKILL.md) 采访、用 [project-goals](../skills/project-goals/SKILL.md) 量现状，补对应缺项。 |
+| 收到新需求、新想法或成效断言，写方案之前 | [empirical-research](../skills/empirical-research/SKILL.md) |
+| 方案、开发或评审中，两种做法都说得通，准备问用户之前 | 先用 [design-principles](../skills/design-principles/SKILL.md) 对照。原则能定的取舍，写方案时把答案和依据随方案交用户确认。开发或评审中，已批准范围内的小取舍可直接定，并向用户说明依据。原则定不了、超出已批准范围、需要改架构或涉及严重损害时，停下来问用户。 |
+| 改动验收通过或上线后 | 用 [project-goals](../skills/project-goals/SKILL.md) 按同一方法复测，报告前后数字。 |
 | 派出或执行代码评审、处理评审意见 | [评审意见处置](review-disposition.md) |
 | 写、改或运行测试，给测试提速 | [测试设计](test-design.md) |
 | 启动、交接或停止临时验证或监控 | [临时监控](temporary-monitoring.md) |
 | 修改个人或项目的 Agent 指令、工作流，或确认它们已生效 | [指令治理](instruction-governance.md) |
-| 工单验收后复盘和收尾 | [工单复盘与收尾](ticket-retrospective.md)（附[汇报模板](ticket-retrospective-template.md)，尚未在真实工单试用） |
+| 工单验收后复盘和收尾 | [工单复盘与收尾](ticket-retrospective.md)（附[汇报模板](ticket-retrospective-template.md)，尚未在真实工单试用）。原则被推翻或同类取舍问过用户两次以上，用 [design-principles](../skills/design-principles/SKILL.md) 提议修改。目标已达到或过时，用 [project-goals](../skills/project-goals/SKILL.md) 提议修改。 |
 | 读取个人 Wiki | [个人 Wiki 读取核对](wiki-read-check.md) |
 | 建立或维护个人 Wiki | [个人 Wiki MVP](wiki-mvp.md) |
 
 同名的 `*-cases.md` 是合成验收案例，只在演练时读。架构决策见 [decisions/](decisions/)。
+
+用户级 Skill 未挂软链接时，按上表直接读对应的 `SKILL.md`。三个决策 Skill 的演练材料见[合成案例](decision-skills-cases.md)。
 
 ## 版本
 
