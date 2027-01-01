@@ -16,6 +16,7 @@
 | 启动、交接或停止临时验证或监控 | [临时监控](temporary-monitoring.md) |
 | 修改个人或项目的 Agent 指令、工作流，或确认它们已生效 | [指令治理](instruction-governance.md) |
 | 工单验收后复盘和收尾，包括只请用户批准关单 | [工单复盘与收尾](ticket-retrospective.md)（附[汇报模板](ticket-retrospective-template.md)，尚未在真实工单试用）。原则被推翻或同类取舍问过用户两次以上，用 [design-principles](../skills/design-principles/SKILL.md) 提议修改。目标已达到或过时，用 [project-goals](../skills/project-goals/SKILL.md) 提议修改。 |
+| 用户说「记住」，或要撤销刚记的内容 | 当场写入，不再问一遍。做法见[用户说「记住」时](wiki-mvp.md#用户说记住时)。 |
 | 读取个人 Wiki | [个人 Wiki 读取核对](wiki-read-check.md) |
 | 建立或维护个人 Wiki | [个人 Wiki MVP](wiki-mvp.md) |
 
