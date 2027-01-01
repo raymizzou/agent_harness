@@ -9,8 +9,8 @@
 | 项目第一次用，缺 `PRINCIPLES.md` 或 `GOALS.md` | 提议建立一次。用户同意后，用 [design-principles](../skills/design-principles/SKILL.md) 采访、用 [project-goals](../skills/project-goals/SKILL.md) 量现状，补对应缺项。 |
 | 收到新需求、新想法或成效断言，写方案之前 | [empirical-research](../skills/empirical-research/SKILL.md) |
 | 方案、开发或评审中，两种做法都说得通，准备问用户之前 | 先用 [design-principles](../skills/design-principles/SKILL.md) 对照。原则能定的取舍，写方案时把答案和依据随方案交用户确认。开发或评审中，已批准范围内的小取舍可直接定，并向用户说明依据。原则定不了、超出已批准范围、需要改架构或涉及严重损害时，停下来问用户。 |
-| 写交接或任务步骤 | 步骤一直列到关单，不停在方案批准。写明本票推进 `GOALS.md` 里的哪个目标、改动前的数字，并把下一行的复测各列成一步。没有 `GOALS.md` 或不推进任何目标时，写明这一点，不列复测。 |
-| 推进目标的改动上线当天，以及上线后第一次真实使用后 | 各用 [project-goals](../skills/project-goals/SKILL.md) 按同一方法复测一次，向用户报告前后数字。上线当天还没有人用过时，写明量到的是改动前的数字。不需要上线的改动，验收通过后复测一次。 |
+| 写交接或任务步骤 | 步骤一直列到关单。写明本票推进 `GOALS.md` 里的哪个目标、改动前的数字，并把下一行的复测各列成一步。没有 `GOALS.md` 或不推进任何目标时，写明这一点，不列复测。 |
+| 推进目标的改动上线当天，以及上线后第一次真实使用后 | 各用 [project-goals](../skills/project-goals/SKILL.md) 按同一方法复测一次，向用户报告前后数字。上线当天还没有人用过时，只报改动前的数字，注明改动后未测量。不需要上线的改动，验收通过后复测一次。 |
 | 派出或执行代码评审、处理评审意见 | [评审意见处置](review-disposition.md) |
 | 写、改或运行测试，给测试提速 | [测试设计](test-design.md) |
 | 启动、交接或停止临时验证或监控 | [临时监控](temporary-monitoring.md) |
