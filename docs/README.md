@@ -9,12 +9,13 @@
 | 项目第一次用，缺 `PRINCIPLES.md` 或 `GOALS.md` | 提议建立一次。用户同意后，用 [design-principles](../skills/design-principles/SKILL.md) 采访、用 [project-goals](../skills/project-goals/SKILL.md) 量现状，补对应缺项。 |
 | 收到新需求、新想法或成效断言，写方案之前 | [empirical-research](../skills/empirical-research/SKILL.md) |
 | 方案、开发或评审中，两种做法都说得通，准备问用户之前 | 先用 [design-principles](../skills/design-principles/SKILL.md) 对照。原则能定的取舍，写方案时把答案和依据随方案交用户确认。开发或评审中，已批准范围内的小取舍可直接定，并向用户说明依据。原则定不了、超出已批准范围、需要改架构或涉及严重损害时，停下来问用户。 |
-| 改动验收通过或上线后 | 用 [project-goals](../skills/project-goals/SKILL.md) 按同一方法复测，报告前后数字。 |
+| 写交接或任务步骤 | 步骤一直列到关单，不停在方案批准。写明本票推进 `GOALS.md` 里的哪个目标、改动前的数字，并把下一行的复测各列成一步。没有 `GOALS.md` 或不推进任何目标时，写明这一点，不列复测。 |
+| 推进目标的改动上线当天，以及上线后第一次真实使用后 | 各用 [project-goals](../skills/project-goals/SKILL.md) 按同一方法复测一次，向用户报告前后数字。上线当天还没有人用过时，写明量到的是改动前的数字。不需要上线的改动，验收通过后复测一次。 |
 | 派出或执行代码评审、处理评审意见 | [评审意见处置](review-disposition.md) |
 | 写、改或运行测试，给测试提速 | [测试设计](test-design.md) |
 | 启动、交接或停止临时验证或监控 | [临时监控](temporary-monitoring.md) |
 | 修改个人或项目的 Agent 指令、工作流，或确认它们已生效 | [指令治理](instruction-governance.md) |
-| 工单验收后复盘和收尾 | [工单复盘与收尾](ticket-retrospective.md)（附[汇报模板](ticket-retrospective-template.md)，尚未在真实工单试用）。原则被推翻或同类取舍问过用户两次以上，用 [design-principles](../skills/design-principles/SKILL.md) 提议修改。目标已达到或过时，用 [project-goals](../skills/project-goals/SKILL.md) 提议修改。 |
+| 工单验收后复盘和收尾，包括只请用户批准关单 | [工单复盘与收尾](ticket-retrospective.md)（附[汇报模板](ticket-retrospective-template.md)，尚未在真实工单试用）。原则被推翻或同类取舍问过用户两次以上，用 [design-principles](../skills/design-principles/SKILL.md) 提议修改。目标已达到或过时，用 [project-goals](../skills/project-goals/SKILL.md) 提议修改。 |
 | 读取个人 Wiki | [个人 Wiki 读取核对](wiki-read-check.md) |
 | 建立或维护个人 Wiki | [个人 Wiki MVP](wiki-mvp.md) |
 
